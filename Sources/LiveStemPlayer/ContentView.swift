@@ -59,13 +59,13 @@ struct HeaderView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Text("8-CH STEM MIXER")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .lineLimit(1)
+                PackTitleAndClockView(backend: backend)
 
                 Spacer(minLength: 4)
 
                 operatingModeSection
+
+                meterTapSection
 
                 bpmControlSection
                     .sheet(isPresented: $isSetAllInsertPickerPresented) {
@@ -145,6 +145,35 @@ struct HeaderView: View {
                     .padding(.vertical, 2)
                     .background(Color.orange.opacity(0.15))
                     .cornerRadius(4)
+            }
+        }
+        .padding(3)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(6)
+    }
+
+    /// Switch globale PRE/POST per i meter dei canali.
+    private var meterTapSection: some View {
+        HStack(spacing: 2) {
+            Text("METER")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundColor(Color.secondary)
+                .padding(.horizontal, 3)
+
+            ForEach(MeterTapPoint.allCases, id: \.self) { point in
+                Button(action: {
+                    self.backend.meterTapPoint = point
+                }) {
+                    Text(point.displayName)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(backend.meterTapPoint == point ? Color.white : Color.primary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(backend.meterTapPoint == point ? Color.green.opacity(0.8) : Color.clear)
+                        .cornerRadius(4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainButtonStyle())
             }
         }
         .padding(3)
@@ -503,32 +532,26 @@ struct MixerStripsView: View {
             // non dell'intera finestra (su macOS 10.15 il layout SwiftUI di
             // stack annidati costa secondi se ricalcolato tutto insieme).
             ForEach(backend.channels) { channel in
-                IsolatedHost(AnyView(
-                    ChannelStripContainerView(
-                        channel: channel,
-                        operatingMode: self.backend.operatingMode,
-                        backend: self.backend,
-                        returnSlot: self.returnSlot(for: channel.index),
-                        onChoosePreInsert: { self.pickerTarget = .preInsert(channel.index) },
-                        onChooseInsert: { self.pickerTarget = .insert(channel.index) }
+                IsolatedHost(id: channel.id) {
+                    AnyView(
+                        ChannelStripHostRoot(
+                            backend: self.backend,
+                            channel: channel,
+                            onPick: { target in self.pickerTarget = target }
+                        )
                     )
-                ))
+                }
                 .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             }
 
-            IsolatedHost(AnyView(
-                MasterStripView(
-                    pluginName: backend.masterPluginName,
-                    pluginError: backend.masterPluginError,
-                    leftMeter: backend.masterLeftMeter,
-                    rightMeter: backend.masterRightMeter,
-                    onChoose: { self.pickerTarget = .master },
-                    onOpenGUI: {
-                        let forceGeneric = NSEvent.modifierFlags.contains(.option)
-                        self.backend.openMasterGUI(forceGeneric: forceGeneric)
-                    }
+            IsolatedHost(id: "master") {
+                AnyView(
+                    MasterStripHostRoot(
+                        backend: self.backend,
+                        onPick: { target in self.pickerTarget = target }
+                    )
                 )
-            ))
+            }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         }
         .frame(maxHeight: .infinity)
@@ -545,36 +568,6 @@ struct MixerStripsView: View {
             }
             .frame(width: 620, height: 540)
         }
-    }
-
-    private func returnSlot(for index: Int) -> ReturnSlotInfo? {
-        if index == 6 {
-            return ReturnSlotInfo(
-                tag: "AUX1",
-                name: backend.aux1PluginName ?? backend.aux1EffectType.defaultDisplayName,
-                hasCustomPlugin: backend.aux1PluginName != nil,
-                error: backend.aux1PluginError,
-                onChoose: { self.pickerTarget = .aux1 },
-                onOpenGUI: {
-                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
-                    self.backend.openAux1GUI(forceGeneric: forceGeneric)
-                }
-            )
-        }
-        if index == 7 {
-            return ReturnSlotInfo(
-                tag: "AUX2",
-                name: backend.aux2PluginName ?? backend.aux2EffectType.defaultDisplayName,
-                hasCustomPlugin: backend.aux2PluginName != nil,
-                error: backend.aux2PluginError,
-                onChoose: { self.pickerTarget = .aux2 },
-                onOpenGUI: {
-                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
-                    self.backend.openAux2GUI(forceGeneric: forceGeneric)
-                }
-            )
-        }
-        return nil
     }
 
     private func handlePick(_ target: SlotPickerTarget, _ choice: FXSelectionChoice) {
@@ -612,6 +605,77 @@ struct MixerStripsView: View {
         case (.aux1, .none), (.aux2, .none):
             break
         }
+    }
+}
+
+// MARK: - Radici dei sotto-alberi isolati (una per strip)
+
+/// Radice di una strip ospitata nel suo NSHostingView. Osserva il backend
+/// direttamente, cosi' l'NSHostingView esterno non deve mai riassegnare
+/// rootView (riassegnarlo durante un click annullava il gesto dei Button).
+struct ChannelStripHostRoot: View {
+    @ObservedObject var backend: LiveStemBackend
+    let channel: AudioChannelStrip
+    let onPick: (SlotPickerTarget) -> Void
+
+    var body: some View {
+        ChannelStripContainerView(
+            channel: channel,
+            operatingMode: backend.operatingMode,
+            backend: backend,
+            returnSlot: returnSlot(for: channel.index),
+            onChoosePreInsert: { self.onPick(.preInsert(self.channel.index)) },
+            onChooseInsert: { self.onPick(.insert(self.channel.index)) }
+        )
+    }
+
+    private func returnSlot(for index: Int) -> ReturnSlotInfo? {
+        if index == 6 {
+            return ReturnSlotInfo(
+                tag: "AUX1",
+                name: backend.aux1PluginName ?? backend.aux1EffectType.defaultDisplayName,
+                hasCustomPlugin: backend.aux1PluginName != nil,
+                error: backend.aux1PluginError,
+                onChoose: { self.onPick(.aux1) },
+                onOpenGUI: {
+                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
+                    self.backend.openAux1GUI(forceGeneric: forceGeneric)
+                }
+            )
+        }
+        if index == 7 {
+            return ReturnSlotInfo(
+                tag: "AUX2",
+                name: backend.aux2PluginName ?? backend.aux2EffectType.defaultDisplayName,
+                hasCustomPlugin: backend.aux2PluginName != nil,
+                error: backend.aux2PluginError,
+                onChoose: { self.onPick(.aux2) },
+                onOpenGUI: {
+                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
+                    self.backend.openAux2GUI(forceGeneric: forceGeneric)
+                }
+            )
+        }
+        return nil
+    }
+}
+
+struct MasterStripHostRoot: View {
+    @ObservedObject var backend: LiveStemBackend
+    let onPick: (SlotPickerTarget) -> Void
+
+    var body: some View {
+        MasterStripView(
+            pluginName: backend.masterPluginName,
+            pluginError: backend.masterPluginError,
+            leftMeter: backend.masterLeftMeter,
+            rightMeter: backend.masterRightMeter,
+            onChoose: { self.onPick(.master) },
+            onOpenGUI: {
+                let forceGeneric = NSEvent.modifierFlags.contains(.option)
+                self.backend.openMasterGUI(forceGeneric: forceGeneric)
+            }
+        )
     }
 }
 
@@ -789,7 +853,6 @@ struct ChannelStripContainerView: View {
     private var topSlots: some View {
         VStack(spacing: 4) {
             firstSlot
-            insertSlot
         }
     }
 
@@ -946,6 +1009,9 @@ struct ChannelStripContainerView: View {
                     loopButton
                 }
             }
+
+            // PAD FX in fondo alla strip (post-mute, pre-fader).
+            insertSlot
         }
     }
 
@@ -1023,7 +1089,6 @@ struct MasterStripView: View {
                     onChoose: onChoose,
                     onOpenGUI: onOpenGUI
                 )
-                Color.clear.frame(height: StripFXSlotView.height)
             }
 
             StripDivider()
@@ -2598,15 +2663,23 @@ final class KnobInputNSView: NSView {
 
 // MARK: - Isolated Hosting (layout SwiftUI confinato a un sotto-albero)
 
+/// NSHostingView che accetta il primo click anche se la finestra/vista non
+/// e' attiva, e diventa first responder senza "consumare" il click.
+final class FirstClickHostingView: NSHostingView<AnyView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+}
+
 /// NSView contenitore senza dimensione intrinseca che ospita un NSHostingView.
 /// Il SwiftUI esterno lo vede come una foglia flessibile, quindi non entra
 /// nel sotto-albero per misurarlo; il sotto-albero ha il suo grafo e
 /// ricalcola il layout da solo quando cambia.
 final class IsolatedHostContainerView: NSView {
-    let host: NSHostingView<AnyView>
+    let host: FirstClickHostingView
 
     init(rootView: AnyView) {
-        host = NSHostingView(rootView: rootView)
+        host = FirstClickHostingView(rootView: rootView)
         super.init(frame: .zero)
         host.translatesAutoresizingMaskIntoConstraints = true
         host.autoresizingMask = [.width, .height]
@@ -2622,6 +2695,10 @@ final class IsolatedHostContainerView: NSView {
         NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+
     override func layout() {
         super.layout()
         if host.frame != bounds {
@@ -2630,18 +2707,23 @@ final class IsolatedHostContainerView: NSView {
     }
 }
 
-struct IsolatedHost: NSViewRepresentable {
-    let content: AnyView
+/// Il contenuto viene costruito UNA volta (makeNSView). Le radici delle strip
+/// osservano da sole backend/canale, quindi updateNSView non fa nulla: se
+/// riassegnassimo rootView a ogni aggiornamento del SwiftUI esterno, su
+/// macOS 10.15 i Button perderebbero il click in corso.
+struct IsolatedHost<ID: Hashable>: NSViewRepresentable {
+    let id: ID
+    let makeContent: () -> AnyView
 
-    init(_ content: AnyView) {
-        self.content = content
+    init(id: ID, _ makeContent: @escaping () -> AnyView) {
+        self.id = id
+        self.makeContent = makeContent
     }
 
     func makeNSView(context: Context) -> IsolatedHostContainerView {
-        IsolatedHostContainerView(rootView: content)
+        IsolatedHostContainerView(rootView: makeContent())
     }
 
     func updateNSView(_ nsView: IsolatedHostContainerView, context: Context) {
-        nsView.host.rootView = content
     }
 }

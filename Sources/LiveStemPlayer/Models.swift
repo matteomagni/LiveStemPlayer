@@ -141,6 +141,21 @@ struct ChannelEQSettings: Codable {
     }
 }
 
+/// Punto di misura dei meter di canale.
+/// PRE: segnale appena entra nella strip (uscita player / ritorno AUX).
+/// POST: dopo Gain + EQ + Pre-Insert + Insert Pad FX (pre-fader).
+enum MeterTapPoint: String, CaseIterable {
+    case pre
+    case post
+
+    var displayName: String {
+        switch self {
+        case .pre: return "PRE"
+        case .post: return "POST"
+        }
+    }
+}
+
 struct AudioComponentDescriptorData: Codable, Equatable {
     var componentType: UInt32
     var componentSubType: UInt32
@@ -153,19 +168,26 @@ struct FXSlotConfiguration: Codable, Equatable {
     var componentDescription: AudioComponentDescriptorData?
     var fullStateData: Data?
     var builtInParameters: [String: Float]? = nil
+    /// Valori correnti del parameterTree AU (chiave = indirizzo parametro come stringa).
+    /// Salvati in aggiunta a `fullStateData`: alcuni plugin non includono (o non
+    /// ripristinano) i parametri nel ClassInfo/fullState, quindi vengono riapplicati
+    /// esplicitamente dopo lo stato completo.
+    var parameterValues: [String: Float]? = nil
 
     init(
         builtInEffectRawValue: String,
         pluginName: String?,
         componentDescription: AudioComponentDescriptorData?,
         fullStateData: Data?,
-        builtInParameters: [String: Float]? = nil
+        builtInParameters: [String: Float]? = nil,
+        parameterValues: [String: Float]? = nil
     ) {
         self.builtInEffectRawValue = builtInEffectRawValue
         self.pluginName = pluginName
         self.componentDescription = componentDescription
         self.fullStateData = fullStateData
         self.builtInParameters = builtInParameters
+        self.parameterValues = parameterValues
     }
 }
 
@@ -252,6 +274,8 @@ struct FrozenEQSignature: Codable, Equatable {
     var hfGainDB: Float
     var hfFreqHz: Float
     var hfBell: Bool
+    /// Gain del canale (dB) incluso nel freeze. nil = 0 dB / manifest precedente al gain nel freeze.
+    var gainDB: Float? = nil
 }
 
 struct FrozenChannelSignature: Codable, Equatable {

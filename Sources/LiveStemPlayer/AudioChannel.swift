@@ -169,6 +169,8 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     @Published private(set) var isLooping: Bool = false
 
     private var isMeterTapInstalled: Bool = false
+    private(set) var meterTapPoint: MeterTapPoint = .post
+    private var meterTapNode: AVAudioNode?
     private static let bufferReleaseQueue = DispatchQueue(
         label: "com.livestemplayer.bufferrelease",
         qos: .utility
@@ -270,7 +272,11 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     }
 
     @Published var gainValue: Double = 0.0 {
-        didSet { applyEQSettings() }
+        didSet {
+            applyEQSettings()
+            // Il Gain è incluso nel freeze: segnala modifiche non freezate in Prepare.
+            onStudioEQParamsChanged?()
+        }
     }
 
     // HF (Red): -15..+15 dB, 1.5..16 kHz, Shelf (default) o Bell
@@ -512,10 +518,46 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         }
     }
 
-    // MARK: - dB Metering (Post-EQ, Lock-Free Audio Tap -> Main Timer)
+    // MARK: - dB Metering (PRE / POST selezionabile, Lock-Free Audio Tap -> Main Timer)
+
+    /// Cambia il punto di misura; se il tap è già attivo viene spostato subito.
+    func setMeterTapPoint(_ point: MeterTapPoint) {
+        guard point != meterTapPoint else { return }
+        meterTapPoint = point
+        guard isMeterTapInstalled else { return }
+        removeMeterTap()
+        installMeterTap()
+    }
+
+    private func resolveMeterTapNode() -> AVAudioNode {
+        switch meterTapPoint {
+        case .pre:
+            // CH1–6: uscita del player (segnale grezzo in ingresso alla strip).
+            if index < 6 {
+                return player
+            }
+            // CH7/CH8: nodo che alimenta la strip (ritorno AUX).
+            if let engine = eqNode.engine,
+               let source = engine.inputConnectionPoint(for: eqNode, inputBus: 0)?.node {
+                return source
+            }
+            return eqNode
+        case .post:
+            // Dopo Gain + EQ + Pre-Insert (+ Insert Pad FX se presente), prima del fader.
+            if insertFXNode != nil, insertOutputAdapter.engine != nil {
+                return insertOutputAdapter
+            }
+            return muteGateMixer
+        }
+    }
 
     func installMeterTap() {
         guard !isMeterTapInstalled, eqNode.engine != nil else {
+            return
+        }
+
+        let tapNode = resolveMeterTapNode()
+        guard tapNode.engine != nil else {
             return
         }
 
@@ -523,7 +565,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         let glitchTracker = tapGlitchTracker
         glitchTracker.resetTiming()
 
-        eqNode.installTap(
+        tapNode.installTap(
             onBus: 0,
             bufferSize: 1024,
             format: nil
@@ -553,12 +595,14 @@ class AudioChannelStrip: ObservableObject, Identifiable {
             )
         }
 
+        meterTapNode = tapNode
         isMeterTapInstalled = true
     }
 
     func removeMeterTap() {
         guard isMeterTapInstalled else { return }
-        eqNode.removeTap(onBus: 0)
+        (meterTapNode ?? eqNode).removeTap(onBus: 0)
+        meterTapNode = nil
         isMeterTapInstalled = false
         meterAccumulator.resetPending()
         tapGlitchTracker.resetTiming()
@@ -1879,6 +1923,17 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         hasReachedPlaybackEnd = false
         invalidateScheduleToken()
         player.stop()
+    }
+
+    /// Imposta la posizione di ripartenza (FFWD / RWND). Va chiamato a player fermo:
+    /// al prossimo play il canale riparte da questo frame della timeline
+    /// (i canali in loop vengono riportati dentro il loop da schedulePlayback).
+    func setPausedTimelineFrame(_ frame: AVAudioFramePosition) {
+        guard let buffer = stereoBuffer, buffer.frameLength > 0 else { return }
+        pausedFrame = max(0, frame)
+        pendingResumeFrame = nil
+        hasReachedPlaybackEnd = false
+        isPreparedAtFrameZero = false
     }
 
     /// Salva la posizione di tutti i player usando lo stesso riferimento temporale.

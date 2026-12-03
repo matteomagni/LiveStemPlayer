@@ -245,7 +245,15 @@ final class MainThreadWatchdog {
     private static let maxSamplesPerSession = 6
     private static let minSampleSpacingMs = 20_000.0
 
+    // ATTENZIONE: /usr/bin/sample sospende il processo mentre campiona e
+    // simbolizza (su 10.15 con plugin Waves puo' durare decine di secondi,
+    // audio compreso). Per questo e' disattivato di default: si abilita solo
+    // per diagnosi con LSP_STALL_SAMPLE=1.
+    private static let isStallSamplingEnabled =
+        ProcessInfo.processInfo.environment["LSP_STALL_SAMPLE"] == "1"
+
     private func captureStallSampleIfAllowed() {
+        guard Self.isStallSamplingEnabled else { return }
         let nowTicks = HostTimeClock.nowTicks()
         stateLock.lock()
         let spacingOK = lastSampleTicks == 0 ||

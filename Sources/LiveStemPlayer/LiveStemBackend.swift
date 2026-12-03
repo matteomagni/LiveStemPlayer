@@ -953,6 +953,19 @@ class LiveStemBackend: ObservableObject {
 
     // Gli 8 canali del mixer stem
     @Published var channels: [AudioChannelStrip] = []
+    private static let meterTapPointDefaultsKey = "LiveStemPlayer.meterTapPoint"
+    /// Punto di misura dei meter di canale (PRE / POST), ricordato tra un avvio e l'altro.
+    @Published var meterTapPoint: MeterTapPoint = MeterTapPoint(
+        rawValue: UserDefaults.standard.string(forKey: "LiveStemPlayer.meterTapPoint") ?? ""
+    ) ?? .post {
+        didSet {
+            guard meterTapPoint != oldValue else { return }
+            UserDefaults.standard.set(meterTapPoint.rawValue, forKey: Self.meterTapPointDefaultsKey)
+            for channel in channels {
+                channel.setMeterTapPoint(meterTapPoint)
+            }
+        }
+    }
 
     // Playlist Stem Pack
     private static let customStemPacksDirectoryDefaultsKey = "LiveStemPlayer.customStemPacksDirectoryPath"
@@ -2151,6 +2164,7 @@ class LiveStemBackend: ObservableObject {
         // 8. Ricostruzione degli 8 canali e tap dB meter (canali + master post-FX stereo).
         for channel in channels {
             connectChannelGraph(channel)
+            channel.setMeterTapPoint(meterTapPoint)
             channel.installMeterTap()
         }
         installMasterMeterTap()
@@ -4154,17 +4168,21 @@ class LiveStemBackend: ObservableObject {
     }
 
     private static func makeFrozenEQSignature(from channel: AudioChannelStrip) -> FrozenEQSignature? {
-        guard channel.isEQEnabled else { return nil }
-        let lfActive = abs(channel.lfGainDB) >= 0.01
-        let lmfActive = abs(channel.lmfGainDB) >= 0.01
-        let hmfActive = abs(channel.hmfGainDB) >= 0.01
-        let hfActive = abs(channel.hfGainDB) >= 0.01
-        guard lfActive || lmfActive || hmfActive || hfActive else {
+        let eqOn = channel.isEQEnabled
+        let lfActive = eqOn && abs(channel.lfGainDB) >= 0.01
+        let lmfActive = eqOn && abs(channel.lmfGainDB) >= 0.01
+        let hmfActive = eqOn && abs(channel.hmfGainDB) >= 0.01
+        let hfActive = eqOn && abs(channel.hfGainDB) >= 0.01
+        let anyBandActive = lfActive || lmfActive || hmfActive || hfActive
+        // Il Gain del canale (pre Pre-Insert, come nel live) viene incluso nel freeze.
+        let gain = max(-12.0, min(12.0, channel.gainValue))
+        let gainActive = abs(gain) >= 0.01
+        guard anyBandActive || gainActive else {
             return nil
         }
 
         return FrozenEQSignature(
-            isEQEnabled: true,
+            isEQEnabled: anyBandActive,
             lfGainDB: lfActive ? roundFreezeFloat(max(-15.0, min(15.0, channel.lfGainDB))) : 0.0,
             lfFreqHz: lfActive ? roundFreezeFloat(max(30.0, min(450.0, channel.lfFreqHz))) : 100.0,
             lfBell: lfActive ? channel.isLFBell : false,
@@ -4176,12 +4194,13 @@ class LiveStemBackend: ObservableObject {
             hmfQ: hmfActive ? roundFreezeFloat(max(0.5, min(3.0, channel.hmfQ))) : 1.5,
             hfGainDB: hfActive ? roundFreezeFloat(max(-15.0, min(15.0, channel.hfGainDB))) : 0.0,
             hfFreqHz: hfActive ? roundFreezeFloat(max(1500.0, min(16000.0, channel.hfFreqHz))) : 8000.0,
-            hfBell: hfActive ? channel.isHFBell : false
+            hfBell: hfActive ? channel.isHFBell : false,
+            gainDB: gainActive ? roundFreezeFloat(gain) : nil
         )
     }
 
     private static func makeFrozenEQSignature(from settings: ChannelEQSettings) -> FrozenEQSignature? {
-        guard settings.isEQEnabled ?? true else { return nil }
+        let eqOn = settings.isEQEnabled ?? true
 
         let lfGain = Double(max(-15.0, min(15.0, settings.lowGainDB)))
         let lfFreq = Double(max(30.0, min(450.0, settings.lowFreqHz ?? 100.0)))
@@ -4225,16 +4244,19 @@ class LiveStemBackend: ObservableObject {
         let hfFreq = Double(max(1500.0, min(16000.0, settings.highFreqHz ?? 8000.0)))
         let hfBell = settings.hfBell ?? false
 
-        let lfActive = abs(lfGain) >= 0.01
-        let lmfActive = abs(lmfGain) >= 0.01
-        let hmfActive = abs(hmfGain) >= 0.01
-        let hfActive = abs(hfGain) >= 0.01
-        guard lfActive || lmfActive || hmfActive || hfActive else {
+        let lfActive = eqOn && abs(lfGain) >= 0.01
+        let lmfActive = eqOn && abs(lmfGain) >= 0.01
+        let hmfActive = eqOn && abs(hmfGain) >= 0.01
+        let hfActive = eqOn && abs(hfGain) >= 0.01
+        let anyBandActive = lfActive || lmfActive || hmfActive || hfActive
+        let gain = Double(max(-12.0, min(12.0, settings.gainDB)))
+        let gainActive = abs(gain) >= 0.01
+        guard anyBandActive || gainActive else {
             return nil
         }
 
         return FrozenEQSignature(
-            isEQEnabled: true,
+            isEQEnabled: anyBandActive,
             lfGainDB: lfActive ? roundFreezeFloat(lfGain) : 0.0,
             lfFreqHz: lfActive ? roundFreezeFloat(lfFreq) : 100.0,
             lfBell: lfActive ? lfBell : false,
@@ -4246,7 +4268,8 @@ class LiveStemBackend: ObservableObject {
             hmfQ: hmfActive ? roundFreezeFloat(hmfQVal) : 1.5,
             hfGainDB: hfActive ? roundFreezeFloat(hfGain) : 0.0,
             hfFreqHz: hfActive ? roundFreezeFloat(hfFreq) : 8000.0,
-            hfBell: hfActive ? hfBell : false
+            hfBell: hfActive ? hfBell : false,
+            gainDB: gainActive ? roundFreezeFloat(gain) : nil
         )
     }
 
@@ -4269,7 +4292,8 @@ class LiveStemBackend: ObservableObject {
                 abs(lhs.hmfQ - rhs.hmfQ) < 0.01 &&
                 abs(lhs.hfGainDB - rhs.hfGainDB) < 0.01 &&
                 abs(lhs.hfFreqHz - rhs.hfFreqHz) < 0.5 &&
-                lhs.hfBell == rhs.hfBell
+                lhs.hfBell == rhs.hfBell &&
+                abs((lhs.gainDB ?? 0.0) - (rhs.gainDB ?? 0.0)) < 0.01
         }
     }
 
@@ -4439,8 +4463,9 @@ class LiveStemBackend: ObservableObject {
 
             // In Live-Set l'EQ live parte spento e flat: preserviamo l'EQ Prepare salvato nel metadata.
             if operatingMode == .liveSet, let existing = existingChannelMeta {
+                // Il Gain in Live-Set è solo un trim live (parte da 0 dB): non sovrascrive il Gain Prepare salvato.
                 return ChannelEQSettings(
-                    gainDB: Float(channel.gainValue),
+                    gainDB: existing.gainDB,
                     lowGainDB: existing.lowGainDB,
                     midGainDB: existing.midGainDB,
                     highGainDB: existing.highGainDB,
@@ -4863,7 +4888,8 @@ class LiveStemBackend: ObservableObject {
                 hfFreqHz: Double(eq.hfFreqHz),
                 isHFBell: eq.hfBell
             )
-            eqUnit.globalGain = 0.0
+            // Gain del canale incluso nel freeze (stessa posizione del live: EQ+Gain -> Pre-Insert).
+            eqUnit.globalGain = max(-12.0, min(12.0, eq.gainDB ?? 0.0))
             eqUnit.bypass = false
             if eqUnit.auAudioUnit.maximumFramesToRender < maxFrames {
                 eqUnit.auAudioUnit.maximumFramesToRender = maxFrames
@@ -4905,7 +4931,7 @@ class LiveStemBackend: ObservableObject {
 
                 switch negotiatePluginFormats(for: unit, engineSampleRate: sampleRate) {
                 case .valid(let inFmt, let outFmt):
-                    applyFullState(preConfig.fullStateData, to: unit)
+                    applyFullState(preConfig.fullStateData, to: unit, parameterValues: preConfig.parameterValues)
                     applyBuiltInFXParameters(preConfig.builtInParameters, to: unit)
                     unit.auAudioUnit.shouldBypassEffect = false
                     if unit.auAudioUnit.maximumFramesToRender < maxFrames {
@@ -4920,7 +4946,7 @@ class LiveStemBackend: ObservableObject {
             } else {
                 let builtInType = AuxEffectType(rawValue: preConfig.builtInEffectRawValue) ?? .reverb
                 let unit = makeAuxEffectNode(for: builtInType, aux: 0, reverbPreset: .largeHall)
-                applyFullState(preConfig.fullStateData, to: unit)
+                applyFullState(preConfig.fullStateData, to: unit, parameterValues: preConfig.parameterValues)
                 applyBuiltInFXParameters(preConfig.builtInParameters, to: unit)
                 unit.auAudioUnit.shouldBypassEffect = false
                 if unit.auAudioUnit.maximumFramesToRender < maxFrames {
@@ -4973,6 +4999,14 @@ class LiveStemBackend: ObservableObject {
             try offlineEngine.start()
         } catch {
             return (nil, "Errore avvio offline engine: \(error.localizedDescription)")
+        }
+
+        // Alcuni plugin riportano i parametri ai default quando vengono inizializzati
+        // dall'engine: riapplica stato + parametri salvati prima di renderizzare.
+        if let preUnit = offlinePreUnit, let preConfig = task.preInsertConfig {
+            applyFullState(preConfig.fullStateData, to: preUnit, parameterValues: preConfig.parameterValues)
+            applyBuiltInFXParameters(preConfig.builtInParameters, to: preUnit)
+            preUnit.auAudioUnit.shouldBypassEffect = false
         }
 
         defer {
@@ -6003,25 +6037,91 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
-    private func applyFullState(_ data: Data?, to audioUnit: AVAudioUnit) {
-        guard let data = data else { return }
+    private func applyFullState(
+        _ data: Data?,
+        to audioUnit: AVAudioUnit,
+        parameterValues: [String: Float]? = nil,
+        resetAfterApply: Bool = true
+    ) {
+        if let data = data {
+            do {
+                let plist = try PropertyListSerialization.propertyList(
+                    from: data,
+                    options: [],
+                    format: nil
+                )
 
-        do {
-            let plist = try PropertyListSerialization.propertyList(
-                from: data,
-                options: [],
-                format: nil
-            )
-
-            if let stateDict = plist as? [String: Any] {
-                audioUnit.auAudioUnit.fullStateForDocument = stateDict
-                audioUnit.reset()
-            } else {
-                print("[FX STATE ERROR] Stato plugin '\(audioUnit.name)' non è un dizionario valido.")
+                if let stateDict = plist as? [String: Any] {
+                    // Ripristino simmetrico alla lettura (kAudioUnitProperty_ClassInfo):
+                    // fullStateForDocument passa da ClassInfoFromDocument, che diversi
+                    // plugin v2 (compressori/dinamiche inclusi) ignorano in silenzio.
+                    var classInfo: CFPropertyList = stateDict as NSDictionary
+                    let status = AudioUnitSetProperty(
+                        audioUnit.audioUnit,
+                        kAudioUnitProperty_ClassInfo,
+                        kAudioUnitScope_Global,
+                        0,
+                        &classInfo,
+                        UInt32(MemoryLayout<CFPropertyList>.size)
+                    )
+                    if status != noErr {
+                        print("[FX STATE WARN] ClassInfo rifiutato da '\(audioUnit.name)' (\(status)), uso fullStateForDocument.")
+                        audioUnit.auAudioUnit.fullStateForDocument = stateDict
+                    }
+                } else {
+                    print("[FX STATE ERROR] Stato plugin '\(audioUnit.name)' non è un dizionario valido.")
+                }
+            } catch {
+                print("[FX STATE ERROR] Impossibile ripristinare stato plugin '\(audioUnit.name)': \(error.localizedDescription)")
             }
-        } catch {
-            print("[FX STATE ERROR] Impossibile ripristinare stato plugin '\(audioUnit.name)': \(error.localizedDescription)")
         }
+
+        applyParameterValues(parameterValues, to: audioUnit)
+
+        if data != nil || parameterValues != nil {
+            notifyAllParametersChanged(for: audioUnit)
+            if resetAfterApply {
+                audioUnit.reset()
+            }
+        }
+    }
+
+    /// Fotografa i valori correnti del parameterTree (solo parametri scrivibili e finiti).
+    private func captureParameterValues(for audioUnit: AVAudioUnit) -> [String: Float]? {
+        guard let tree = audioUnit.auAudioUnit.parameterTree else { return nil }
+        var values: [String: Float] = [:]
+        for param in tree.allParameters where param.flags.contains(.flag_IsWritable) {
+            let value = param.value
+            guard value.isFinite else { continue }
+            values[String(param.address)] = value
+        }
+        return values.isEmpty ? nil : values
+    }
+
+    private func applyParameterValues(_ values: [String: Float]?, to audioUnit: AVAudioUnit) {
+        guard let values = values, !values.isEmpty,
+              let tree = audioUnit.auAudioUnit.parameterTree else {
+            return
+        }
+        for param in tree.allParameters where param.flags.contains(.flag_IsWritable) {
+            guard let saved = values[String(param.address)], saved.isFinite else { continue }
+            var target = saved
+            if param.minValue <= param.maxValue {
+                target = min(max(saved, param.minValue), param.maxValue)
+            }
+            param.setValue(target, originator: nil)
+        }
+    }
+
+    /// Avvisa host/GUI del plugin che tutti i parametri sono cambiati dopo un ripristino stato.
+    private func notifyAllParametersChanged(for audioUnit: AVAudioUnit) {
+        var anyParameter = AudioUnitParameter(
+            mAudioUnit: audioUnit.audioUnit,
+            mParameterID: AudioUnitParameterID(kAUParameterListener_AnyParameter),
+            mScope: kAudioUnitScope_Global,
+            mElement: 0
+        )
+        _ = AUParameterListenerNotify(nil, nil, &anyParameter)
     }
 
     private func parseNumericDisplayValue(from text: String) -> Float? {
@@ -6369,7 +6469,8 @@ class LiveStemBackend: ObservableObject {
                 componentManufacturer: desc.componentManufacturer
             ),
             fullStateData: encodeFullState(for: node),
-            builtInParameters: captureBuiltInFXParameters(for: node)
+            builtInParameters: captureBuiltInFXParameters(for: node),
+            parameterValues: captureParameterValues(for: node)
         )
     }
 
@@ -6391,7 +6492,8 @@ class LiveStemBackend: ObservableObject {
                     componentManufacturer: desc.componentManufacturer
                 ),
                 fullStateData: encodeFullState(for: customNode),
-                builtInParameters: nil
+                builtInParameters: nil,
+                parameterValues: captureParameterValues(for: customNode)
             )
         } else {
             configureAuxEffectNode(builtInNode, type: builtInType, aux: aux)
@@ -6426,15 +6528,16 @@ class LiveStemBackend: ObservableObject {
     private enum ResolvedFXSlotPlan {
         case noChange
         case clearToNone(error: String?)
-        case keepExistingAndApplyState(Data?, builtInParameters: [String: Float]?)
-        case applyBuiltIn(type: AuxEffectType, stateData: Data?, builtInParameters: [String: Float]?)
+        case keepExistingAndApplyState(Data?, builtInParameters: [String: Float]?, parameterValues: [String: Float]?)
+        case applyBuiltIn(type: AuxEffectType, stateData: Data?, builtInParameters: [String: Float]?, parameterValues: [String: Float]?)
         case applyCustomPlugin(
             plugin: AVAudioUnit,
             name: String,
             inputFormat: AVAudioFormat,
             outputFormat: AVAudioFormat,
             stateData: Data?,
-            builtInParameters: [String: Float]?
+            builtInParameters: [String: Float]?,
+            parameterValues: [String: Float]?
         )
         case failedPluginFallback(
             error: String,
@@ -6570,7 +6673,8 @@ class LiveStemBackend: ObservableObject {
                descriptorMatches(existing, descData) {
                 return .keepExistingAndApplyState(
                     config.fullStateData,
-                    builtInParameters: config.builtInParameters
+                    builtInParameters: config.builtInParameters,
+                    parameterValues: config.parameterValues
                 )
             }
 
@@ -6591,7 +6695,8 @@ class LiveStemBackend: ObservableObject {
                         inputFormat: inFmt,
                         outputFormat: outFmt,
                         stateData: config.fullStateData,
-                        builtInParameters: config.builtInParameters
+                        builtInParameters: config.builtInParameters,
+                        parameterValues: config.parameterValues
                     )
                 }
             }
@@ -6604,13 +6709,15 @@ class LiveStemBackend: ObservableObject {
             if currentCustomNode == nil && currentBuiltInType == fallbackType {
                 return .keepExistingAndApplyState(
                     config.fullStateData,
-                    builtInParameters: config.builtInParameters
+                    builtInParameters: config.builtInParameters,
+                    parameterValues: config.parameterValues
                 )
             }
             return .applyBuiltIn(
                 type: fallbackType,
                 stateData: config.fullStateData,
-                builtInParameters: config.builtInParameters
+                builtInParameters: config.builtInParameters,
+                parameterValues: config.parameterValues
             )
         }
     }
@@ -6633,7 +6740,8 @@ class LiveStemBackend: ObservableObject {
                descriptorMatches(existing, descData) {
                 return .keepExistingAndApplyState(
                     config.fullStateData,
-                    builtInParameters: config.builtInParameters
+                    builtInParameters: config.builtInParameters,
+                    parameterValues: config.parameterValues
                 )
             }
 
@@ -6651,7 +6759,8 @@ class LiveStemBackend: ObservableObject {
                         inputFormat: inFmt,
                         outputFormat: outFmt,
                         stateData: config.fullStateData,
-                        builtInParameters: config.builtInParameters
+                        builtInParameters: config.builtInParameters,
+                        parameterValues: config.parameterValues
                     )
                 }
             }
@@ -6668,7 +6777,8 @@ class LiveStemBackend: ObservableObject {
                 inputFormat: inFmt,
                 outputFormat: outFmt,
                 stateData: config.fullStateData,
-                builtInParameters: config.builtInParameters
+                builtInParameters: config.builtInParameters,
+                parameterValues: config.parameterValues
             )
         }
     }
@@ -7032,7 +7142,12 @@ class LiveStemBackend: ObservableObject {
                             ch.hfGainDB = max(-15.0, min(15.0, Double(s.highGainDB)))
                         }
 
-                        ch.gainValue = max(-12.0, min(12.0, Double(s.gainDB)))
+                        if activeModeAtStart == .liveSet {
+                            // Live-Set parte sempre con Gain a 0 dB (il Gain Prepare è nel freeze): non si ricarica.
+                            ch.gainValue = 0.0
+                        } else {
+                            ch.gainValue = max(-12.0, min(12.0, Double(s.gainDB)))
+                        }
                         ch.isPreInsertActive = s.isPreInsertActive ?? true
                         ch.configureTrackShift(beats: s.trackShiftBeats, bpm: packBPM)
                         if let insertActive = s.isInsertActive {
@@ -7182,6 +7297,21 @@ class LiveStemBackend: ObservableObject {
                 } else {
                     applyMutations()
                 }
+                // Alcuni plugin (es. compressori Pre-Insert) azzerano i parametri quando
+                // l'engine li inizializza dopo l'attach: riapplica lo stato salvato a grafo pronto.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                    guard let self = self,
+                          self.packLoadGeneration == loadID else {
+                        return
+                    }
+                    self.reapplySavedPluginStatesAfterPackLoad(
+                        preInsertConfigs: targetPreInsertConfigs,
+                        insertConfigs: targetInsertConfigs,
+                        masterConfig: pack.metadata.masterFX,
+                        aux1Config: pack.metadata.aux1FX,
+                        aux2Config: pack.metadata.aux2FX
+                    )
+                }
                 if pack.metadata.aux2FX == nil {
                     if let aux2Node = self.aux2CustomFXNode,
                        let defaultDesc = Self.defaultAux2Config.componentDescription,
@@ -7271,6 +7401,53 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
+    private func reapplySavedPluginStateIfMatching(
+        _ config: FXSlotConfiguration?,
+        to node: AVAudioUnit?
+    ) -> Bool {
+        guard let config = config,
+              let descData = config.componentDescription,
+              let node = node,
+              descriptorMatches(node, descData),
+              config.fullStateData != nil || config.parameterValues != nil else {
+            return false
+        }
+        // Niente reset(): il nodo può essere già in riproduzione (autoPlay).
+        applyFullState(
+            config.fullStateData,
+            to: node,
+            parameterValues: config.parameterValues,
+            resetAfterApply: false
+        )
+        applyBuiltInFXParameters(config.builtInParameters, to: node)
+        return true
+    }
+
+    private func reapplySavedPluginStatesAfterPackLoad(
+        preInsertConfigs: [FXSlotConfiguration?],
+        insertConfigs: [FXSlotConfiguration?],
+        masterConfig: FXSlotConfiguration?,
+        aux1Config: FXSlotConfiguration?,
+        aux2Config: FXSlotConfiguration?
+    ) {
+        for i in 0..<channels.count {
+            let channel = channels[i]
+            if i < preInsertConfigs.count,
+               reapplySavedPluginStateIfMatching(preInsertConfigs[i], to: channel.preInsertFXNode) {
+                channel.applyPreInsertBypassState()
+            }
+            if i < insertConfigs.count,
+               reapplySavedPluginStateIfMatching(insertConfigs[i], to: channel.insertFXNode) {
+                channel.applyInsertBypassState()
+            }
+        }
+        _ = reapplySavedPluginStateIfMatching(masterConfig, to: masterFXNode)
+        _ = reapplySavedPluginStateIfMatching(aux1Config, to: aux1CustomFXNode)
+        if reapplySavedPluginStateIfMatching(aux2Config, to: aux2CustomFXNode) {
+            syncChannel8KnobsFromAux2Parameters()
+        }
+    }
+
     private func applyResolvedSlotPlan(
         _ plan: ResolvedFXSlotPlan,
         slot: AuxPluginSlot
@@ -7292,26 +7469,26 @@ class LiveStemBackend: ObservableObject {
                 channel.preInsertPluginName = nil
                 channel.preInsertPluginError = error
 
-            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+            case .keepExistingAndApplyState(let stateData, let builtInParameters, let parameterValues):
                 if let target = channel.preInsertFXNode {
-                    applyFullState(stateData, to: target)
+                    applyFullState(stateData, to: target, parameterValues: parameterValues)
                     applyBuiltInFXParameters(builtInParameters, to: target)
                     channel.applyPreInsertBypassState()
                 }
                 channel.preInsertPluginError = nil
 
-            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, let builtInParameters):
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, let builtInParameters, let parameterValues):
                 detachAndClearNode(channel.preInsertFXNode)
                 channel.preInsertFXNode = plugin
                 channel.preInsertInputFormat = inFmt
                 channel.preInsertOutputFormat = outFmt
                 channel.preInsertPluginName = name
                 channel.preInsertPluginError = nil
-                applyFullState(stateData, to: plugin)
+                applyFullState(stateData, to: plugin, parameterValues: parameterValues)
                 applyBuiltInFXParameters(builtInParameters, to: plugin)
                 channel.applyPreInsertBypassState()
 
-            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+            case .applyBuiltIn(let type, let stateData, let builtInParameters, let parameterValues):
                 detachAndClearNode(channel.preInsertFXNode)
                 let builtInNode = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
                 channel.preInsertFXNode = builtInNode
@@ -7319,7 +7496,7 @@ class LiveStemBackend: ObservableObject {
                 channel.preInsertOutputFormat = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
                 channel.preInsertPluginName = type.defaultDisplayName
                 channel.preInsertPluginError = nil
-                applyFullState(stateData, to: builtInNode)
+                applyFullState(stateData, to: builtInNode, parameterValues: parameterValues)
                 applyBuiltInFXParameters(builtInParameters, to: builtInNode)
                 channel.applyPreInsertBypassState()
 
@@ -7348,26 +7525,26 @@ class LiveStemBackend: ObservableObject {
                 channel.insertPluginName = nil
                 channel.insertPluginError = error
 
-            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+            case .keepExistingAndApplyState(let stateData, let builtInParameters, let parameterValues):
                 if let target = channel.insertFXNode {
-                    applyFullState(stateData, to: target)
+                    applyFullState(stateData, to: target, parameterValues: parameterValues)
                     applyBuiltInFXParameters(builtInParameters, to: target)
                     channel.applyInsertBypassState()
                 }
                 channel.insertPluginError = nil
 
-            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, let builtInParameters):
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, let builtInParameters, let parameterValues):
                 detachAndClearNode(channel.insertFXNode)
                 channel.insertFXNode = plugin
                 channel.insertInputFormat = inFmt
                 channel.insertOutputFormat = outFmt
                 channel.insertPluginName = name
                 channel.insertPluginError = nil
-                applyFullState(stateData, to: plugin)
+                applyFullState(stateData, to: plugin, parameterValues: parameterValues)
                 applyBuiltInFXParameters(builtInParameters, to: plugin)
                 channel.applyInsertBypassState()
 
-            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+            case .applyBuiltIn(let type, let stateData, let builtInParameters, let parameterValues):
                 detachAndClearNode(channel.insertFXNode)
                 let builtInNode = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
                 channel.insertFXNode = builtInNode
@@ -7375,7 +7552,7 @@ class LiveStemBackend: ObservableObject {
                 channel.insertOutputFormat = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
                 channel.insertPluginName = type.defaultDisplayName
                 channel.insertPluginError = nil
-                applyFullState(stateData, to: builtInNode)
+                applyFullState(stateData, to: builtInNode, parameterValues: parameterValues)
                 applyBuiltInFXParameters(builtInParameters, to: builtInNode)
                 channel.applyInsertBypassState()
 
@@ -7401,24 +7578,24 @@ class LiveStemBackend: ObservableObject {
                 masterPluginName = nil
                 masterPluginError = error
 
-            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+            case .keepExistingAndApplyState(let stateData, let builtInParameters, let parameterValues):
                 if let target = masterFXNode {
-                    applyFullState(stateData, to: target)
+                    applyFullState(stateData, to: target, parameterValues: parameterValues)
                     applyBuiltInFXParameters(builtInParameters, to: target)
                 }
                 masterPluginError = nil
 
-            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, let builtInParameters):
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, let builtInParameters, let parameterValues):
                 detachAndClearNode(masterFXNode)
                 masterFXNode = plugin
                 masterFXInputFormat = inFmt
                 masterFXOutputFormat = outFmt
                 masterPluginName = name
                 masterPluginError = nil
-                applyFullState(stateData, to: plugin)
+                applyFullState(stateData, to: plugin, parameterValues: parameterValues)
                 applyBuiltInFXParameters(builtInParameters, to: plugin)
 
-            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+            case .applyBuiltIn(let type, let stateData, let builtInParameters, let parameterValues):
                 detachAndClearNode(masterFXNode)
                 let builtInNode = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
                 masterFXNode = builtInNode
@@ -7426,7 +7603,7 @@ class LiveStemBackend: ObservableObject {
                 masterFXOutputFormat = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
                 masterPluginName = type.defaultDisplayName
                 masterPluginError = nil
-                applyFullState(stateData, to: builtInNode)
+                applyFullState(stateData, to: builtInNode, parameterValues: parameterValues)
                 applyBuiltInFXParameters(builtInParameters, to: builtInNode)
 
             case .failedPluginFallback(let error, _):
@@ -7443,15 +7620,15 @@ class LiveStemBackend: ObservableObject {
             case .noChange, .clearToNone:
                 break
 
-            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+            case .keepExistingAndApplyState(let stateData, let builtInParameters, let parameterValues):
                 let target: AVAudioUnit = aux1CustomFXNode ?? aux1FXNode
-                applyFullState(stateData, to: target)
+                applyFullState(stateData, to: target, parameterValues: parameterValues)
                 if aux1CustomFXNode == nil {
                     applyBuiltInFXParameters(builtInParameters, to: target, aux: 1)
                 }
                 aux1PluginError = nil
 
-            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+            case .applyBuiltIn(let type, let stateData, let builtInParameters, let parameterValues):
                 detachAndClearNode(aux1CustomFXNode)
                 aux1CustomFXNode = nil
                 aux1CustomInputFormat = nil
@@ -7460,17 +7637,17 @@ class LiveStemBackend: ObservableObject {
                 aux1PluginError = nil
                 aux1EffectType = type
                 aux1FXNode = makeAuxEffectNode(for: type, aux: 1)
-                applyFullState(stateData, to: aux1FXNode)
+                applyFullState(stateData, to: aux1FXNode, parameterValues: parameterValues)
                 applyBuiltInFXParameters(builtInParameters, to: aux1FXNode, aux: 1)
 
-            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, _):
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, _, let parameterValues):
                 detachAndClearNode(aux1CustomFXNode)
                 aux1CustomFXNode = plugin
                 aux1CustomInputFormat = inFmt
                 aux1CustomOutputFormat = outFmt
                 aux1PluginName = name
                 aux1PluginError = nil
-                applyFullState(stateData, to: plugin)
+                applyFullState(stateData, to: plugin, parameterValues: parameterValues)
 
             case .failedPluginFallback(let error, let fallbackType):
                 detachAndClearNode(aux1CustomFXNode)
@@ -7488,16 +7665,16 @@ class LiveStemBackend: ObservableObject {
             case .noChange, .clearToNone:
                 break
 
-            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+            case .keepExistingAndApplyState(let stateData, let builtInParameters, let parameterValues):
                 let target: AVAudioUnit = aux2CustomFXNode ?? aux2FXNode
-                applyFullState(stateData, to: target)
+                applyFullState(stateData, to: target, parameterValues: parameterValues)
                 if aux2CustomFXNode == nil {
                     applyBuiltInFXParameters(builtInParameters, to: target, aux: 2)
                 }
                 aux2PluginError = nil
                 syncChannel8KnobsFromAux2Parameters()
 
-            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+            case .applyBuiltIn(let type, let stateData, let builtInParameters, let parameterValues):
                 detachAndClearNode(aux2CustomFXNode)
                 aux2CustomFXNode = nil
                 aux2CustomInputFormat = nil
@@ -7506,18 +7683,18 @@ class LiveStemBackend: ObservableObject {
                 aux2PluginError = nil
                 aux2EffectType = type
                 aux2FXNode = makeAuxEffectNode(for: type, aux: 2)
-                applyFullState(stateData, to: aux2FXNode)
+                applyFullState(stateData, to: aux2FXNode, parameterValues: parameterValues)
                 applyBuiltInFXParameters(builtInParameters, to: aux2FXNode, aux: 2)
                 refreshAux2ParameterBindings()
 
-            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, _):
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, _, let parameterValues):
                 detachAndClearNode(aux2CustomFXNode)
                 aux2CustomFXNode = plugin
                 aux2CustomInputFormat = inFmt
                 aux2CustomOutputFormat = outFmt
                 aux2PluginName = name
                 aux2PluginError = nil
-                applyFullState(stateData, to: plugin)
+                applyFullState(stateData, to: plugin, parameterValues: parameterValues)
                 refreshAux2ParameterBindings()
 
             case .failedPluginFallback(let error, let fallbackType):
@@ -7678,11 +7855,14 @@ class LiveStemBackend: ObservableObject {
             beats: channels[index].trackShiftBeats,
             bpm: activePackBPM
         )
+        // I file freezati (_frozen) contengono già Gain/EQ/Pre-Insert: mai normalizzarli.
+        let isFrozenFile = url.deletingLastPathComponent().lastPathComponent == "_frozen"
         channels[index].loadFile(
             url: url,
             loop: channels[index].isLooping,
             autoPlay: false,
-            initialTrimSeconds: activePackTrimSeconds
+            initialTrimSeconds: activePackTrimSeconds,
+            skipNormalization: isFrozenFile
         )
         if operatingMode == .prepare {
             hasUnfrozenPrepareChanges = true

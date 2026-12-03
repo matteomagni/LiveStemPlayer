@@ -13,6 +13,7 @@ SOURCES=(
   "Sources/LiveStemPlayer/AudioChannel.swift"
   "Sources/LiveStemPlayer/LiveStemBackend.swift"
   "Sources/LiveStemPlayer/AUPluginCatalog.swift"
+  "Sources/LiveStemPlayer/TransportClock.swift"
   "Sources/LiveStemPlayer/ContentView.swift"
   "Sources/LiveStemPlayer/main.swift"
 )
