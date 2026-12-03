@@ -1,8 +1,495 @@
 import Foundation
 import AVFoundation
+import Accelerate
+import AudioToolbox
+import CoreAudioKit
+import AppKit
 import Combine
 import CoreMIDI
 import Darwin
+
+// MARK: - AU Plugin GUI Window Manager
+
+private enum AuxPluginSlot: Hashable {
+    case channelInsert(Int)
+    case aux1
+    case aux2
+    case master
+}
+
+private final class PluginWindowCloseProxy: NSObject, NSWindowDelegate {
+    private let onClose: () -> Void
+    private var frameObserver: NSObjectProtocol?
+
+    init(onClose: @escaping () -> Void) {
+        self.onClose = onClose
+    }
+
+    deinit {
+        invalidateObservers()
+    }
+
+    func attachFrameObserver(_ observer: NSObjectProtocol) {
+        invalidateObservers()
+        frameObserver = observer
+    }
+
+    func invalidateObservers() {
+        if let observer = frameObserver {
+            NotificationCenter.default.removeObserver(observer)
+            frameObserver = nil
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        invalidateObservers()
+        onClose()
+    }
+}
+
+private final class PluginGUIWindowManager {
+    private struct WindowEntry {
+        let window: NSWindow
+        let delegateProxy: PluginWindowCloseProxy
+        let audioUnitID: ObjectIdentifier
+    }
+
+    private var entries: [AuxPluginSlot: WindowEntry] = [:]
+    private var requestTokens: [AuxPluginSlot: UUID] = [:]
+
+    func openGUI(
+        for audioUnit: AVAudioUnit,
+        slot: AuxPluginSlot,
+        title: String,
+        forceGeneric: Bool = false,
+        isStillActive: @escaping () -> Bool
+    ) {
+        let totalStart = HostTimeClock.nowTicks()
+        PerfLogger.shared.pushContext("openGUI: \(title)")
+        defer { PerfLogger.shared.popContext() }
+
+        if !forceGeneric,
+           let existing = entries[slot],
+           existing.audioUnitID == ObjectIdentifier(audioUnit) {
+            existing.window.title = title
+            existing.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            let elapsedMs = HostTimeClock.milliseconds(from: totalStart)
+            if elapsedMs >= 80.0 {
+                PerfLogger.shared.log(String(
+                    format: "[PERF GUI] reuse '%@' -> %.1f ms",
+                    title,
+                    elapsedMs
+                ))
+            }
+            return
+        }
+
+        let closeStart = HostTimeClock.nowTicks()
+        closeWindow(for: slot)
+        let closeMs = HostTimeClock.milliseconds(from: closeStart)
+
+        if forceGeneric {
+            let genStart = HostTimeClock.nowTicks()
+            let genericVC = makeGenericAUViewController(for: audioUnit.audioUnit)
+            let genMs = HostTimeClock.milliseconds(from: genStart)
+            let presentStart = HostTimeClock.nowTicks()
+            presentViewController(
+                genericVC,
+                audioUnit: audioUnit,
+                slot: slot,
+                title: "\(title) (Params)"
+            )
+            let presentMs = HostTimeClock.milliseconds(from: presentStart)
+            let totalMs = HostTimeClock.milliseconds(from: totalStart)
+            PerfLogger.shared.log(String(
+                format: "[PERF GUI] generic '%@' close=%.1fms makeGeneric=%.1fms present=%.1fms TOTAL=%.1fms",
+                title, closeMs, genMs, presentMs, totalMs
+            ))
+            return
+        }
+
+        // Per AUv2 (es. Waves), carica prima direttamente CocoaUI in-process
+        // evitando il wrapper requestViewController che su Catalina puo' impallare OpenGL.
+        let cocoaStart = HostTimeClock.nowTicks()
+        if let cocoaView = loadAUv2CocoaView(for: audioUnit.audioUnit, title: title) {
+            let cocoaMs = HostTimeClock.milliseconds(from: cocoaStart)
+            let presentStart = HostTimeClock.nowTicks()
+            presentDirectCocoaView(
+                cocoaView,
+                audioUnit: audioUnit,
+                slot: slot,
+                title: title
+            )
+            let presentMs = HostTimeClock.milliseconds(from: presentStart)
+            let totalMs = HostTimeClock.milliseconds(from: totalStart)
+            if totalMs >= 80.0 {
+                PerfLogger.shared.log(String(
+                    format: "[PERF GUI] directCocoa '%@' close=%.1fms loadCocoaUI=%.1fms present=%.1fms TOTAL=%.1fms",
+                    title, closeMs, cocoaMs, presentMs, totalMs
+                ))
+            }
+            return
+        }
+        let cocoaProbeMs = HostTimeClock.milliseconds(from: cocoaStart)
+
+        let token = UUID()
+        requestTokens[slot] = token
+        let requestSentTicks = HostTimeClock.nowTicks()
+        PerfLogger.shared.log(String(
+            format: "[PERF GUI] requestViewController avviato '%@' (cocoaProbe=%.1fms)",
+            title, cocoaProbeMs
+        ))
+
+        audioUnit.auAudioUnit.requestViewController { [weak self] viewController in
+            DispatchQueue.main.async {
+                guard let self = self,
+                      self.requestTokens[slot] == token,
+                      isStillActive() else {
+                    return
+                }
+
+                let waitMs = HostTimeClock.milliseconds(from: requestSentTicks)
+                PerfLogger.shared.pushContext("openGUI(async): \(title)")
+                defer { PerfLogger.shared.popContext() }
+
+                let resolveStart = HostTimeClock.nowTicks()
+                let resolvedController: NSViewController
+                let kindLabel: String
+                if let customVC = viewController {
+                    resolvedController = customVC
+                    kindLabel = "AUv3/VC"
+                } else {
+                    resolvedController = self.makeGenericAUViewController(for: audioUnit.audioUnit)
+                    kindLabel = "genericFallback"
+                }
+                let resolveMs = HostTimeClock.milliseconds(from: resolveStart)
+
+                let presentStart = HostTimeClock.nowTicks()
+                self.presentViewController(
+                    resolvedController,
+                    audioUnit: audioUnit,
+                    slot: slot,
+                    title: title
+                )
+                let presentMs = HostTimeClock.milliseconds(from: presentStart)
+                PerfLogger.shared.log(String(
+                    format: "[PERF GUI] %@ '%@' asyncWait=%.1fms resolve=%.1fms present=%.1fms",
+                    kindLabel, title, waitMs, resolveMs, presentMs
+                ))
+            }
+        }
+    }
+
+    func closeWindow(for slot: AuxPluginSlot) {
+        requestTokens[slot] = UUID()
+
+        guard let entry = entries.removeValue(forKey: slot) else {
+            return
+        }
+
+        entry.delegateProxy.invalidateObservers()
+        entry.window.delegate = nil
+        entry.window.orderOut(nil)
+        entry.window.contentViewController = nil
+        entry.window.contentView = nil
+        entry.window.close()
+    }
+
+    func closeAll() {
+        for slot in Array(entries.keys) {
+            closeWindow(for: slot)
+        }
+        requestTokens.removeAll()
+    }
+
+    private func clampPopupSize(_ size: NSSize) -> NSSize {
+        let fallback = NSSize(
+            width: size.width > 50 ? size.width : 800,
+            height: size.height > 50 ? size.height : 560
+        )
+        guard let visible = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame else {
+            return fallback
+        }
+        return NSSize(
+            width: min(fallback.width, max(360, visible.width - 40)),
+            height: min(fallback.height, max(260, visible.height - 60))
+        )
+    }
+
+    private func resolvedCocoaViewSize(for view: NSView) -> NSSize {
+        var width = view.frame.size.width
+        var height = view.frame.size.height
+
+        let boundsSize = view.bounds.size
+        if boundsSize.width > 50 && boundsSize.width <= 2400 {
+            width = max(width, boundsSize.width)
+        }
+        if boundsSize.height > 50 && boundsSize.height <= 2400 {
+            height = max(height, boundsSize.height)
+        }
+
+        for subview in view.subviews where !subview.isHidden {
+            let subMaxX = subview.frame.maxX
+            let subMaxY = subview.frame.maxY
+            if subMaxX > 50 && subMaxX <= 2400 {
+                width = max(width, subMaxX)
+            }
+            if subMaxY > 50 && subMaxY <= 2400 {
+                height = max(height, subMaxY)
+            }
+        }
+
+        return clampPopupSize(NSSize(width: width, height: height))
+    }
+
+    private func presentDirectCocoaView(
+        _ cocoaView: NSView,
+        audioUnit: AVAudioUnit,
+        slot: AuxPluginSlot,
+        title: String
+    ) {
+        closeWindow(for: slot)
+
+        let targetSize = resolvedCocoaViewSize(for: cocoaView)
+        cocoaView.frame = NSRect(origin: .zero, size: targetSize)
+        cocoaView.bounds = NSRect(origin: .zero, size: targetSize)
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: targetSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.title = title
+        window.contentMinSize = NSSize(width: 320, height: 220)
+
+        let proxy = PluginWindowCloseProxy { [weak self, weak window] in
+            guard let self = self, let window = window else { return }
+            if let current = self.entries[slot], current.window === window {
+                current.window.contentView = nil
+                self.entries.removeValue(forKey: slot)
+            }
+        }
+
+        window.delegate = proxy
+        window.contentView = cocoaView
+        window.setContentSize(targetSize)
+        window.center()
+
+        cocoaView.postsFrameChangedNotifications = true
+        var isSyncingWindowSize = false
+        let frameObs = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: cocoaView,
+            queue: .main
+        ) { [weak self, weak window, weak cocoaView] _ in
+            guard let self = self,
+                  let window = window,
+                  let cocoaView = cocoaView,
+                  !isSyncingWindowSize,
+                  !window.inLiveResize else {
+                return
+            }
+            let viewSize = self.clampPopupSize(cocoaView.frame.size)
+            let currentContent = window.contentLayoutRect.size
+            if abs(viewSize.width - currentContent.width) > 1.5 ||
+                abs(viewSize.height - currentContent.height) > 1.5 {
+                isSyncingWindowSize = true
+                window.setContentSize(viewSize)
+                if cocoaView.bounds.size != viewSize {
+                    cocoaView.bounds = NSRect(origin: .zero, size: viewSize)
+                }
+                isSyncingWindowSize = false
+            }
+        }
+        proxy.attachFrameObserver(frameObs)
+
+        entries[slot] = WindowEntry(
+            window: window,
+            delegateProxy: proxy,
+            audioUnitID: ObjectIdentifier(audioUnit)
+        )
+
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func presentViewController(
+        _ viewController: NSViewController,
+        audioUnit: AVAudioUnit,
+        slot: AuxPluginSlot,
+        title: String
+    ) {
+        closeWindow(for: slot)
+
+        let pref = viewController.preferredContentSize
+        let viewSize = viewController.view.frame.size
+        let width = pref.width > 50 ? pref.width : (viewSize.width > 50 ? viewSize.width : 800)
+        let height = pref.height > 50 ? pref.height : (viewSize.height > 50 ? viewSize.height : 560)
+        let targetSize = clampPopupSize(NSSize(width: width, height: height))
+
+        if viewController.preferredContentSize.width <= 0 ||
+           viewController.preferredContentSize.height <= 0 {
+            viewController.preferredContentSize = targetSize
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: targetSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.title = title
+        window.contentMinSize = NSSize(width: 320, height: 220)
+
+        let proxy = PluginWindowCloseProxy { [weak self, weak window] in
+            guard let self = self, let window = window else { return }
+            if let current = self.entries[slot], current.window === window {
+                current.window.contentViewController = nil
+                self.entries.removeValue(forKey: slot)
+            }
+        }
+
+        window.delegate = proxy
+        window.contentViewController = viewController
+        window.setContentSize(targetSize)
+        window.center()
+
+        entries[slot] = WindowEntry(
+            window: window,
+            delegateProxy: proxy,
+            audioUnitID: ObjectIdentifier(audioUnit)
+        )
+
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func makeGenericAUViewController(
+        for audioUnit: AudioUnit
+    ) -> NSViewController {
+        let genericView = AUGenericView(audioUnit: audioUnit)
+        genericView.showsExpertParameters = false
+
+        let docWidth = max(460, genericView.frame.width)
+        let docHeight = max(240, genericView.frame.height)
+        genericView.frame = NSRect(x: 0, y: 0, width: docWidth, height: docHeight)
+
+        let windowSize = NSSize(
+            width: min(760, docWidth + 24),
+            height: min(620, docHeight + 16)
+        )
+
+        let scrollView = NSScrollView(frame: NSRect(origin: .zero, size: windowSize))
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+        scrollView.documentView = genericView
+
+        let controller = NSViewController()
+        controller.view = scrollView
+        controller.preferredContentSize = windowSize
+        return controller
+    }
+
+    private func loadAUv2CocoaView(for audioUnit: AudioUnit, title: String) -> NSView? {
+        var dataSize: UInt32 = 0
+        var writable: DarwinBoolean = false
+
+        let infoStatus = AudioUnitGetPropertyInfo(
+            audioUnit,
+            kAudioUnitProperty_CocoaUI,
+            kAudioUnitScope_Global,
+            0,
+            &dataSize,
+            &writable
+        )
+
+        guard infoStatus == noErr,
+              dataSize >= UInt32(MemoryLayout<AudioUnitCocoaViewInfo>.size) else {
+            return nil
+        }
+
+        let rawPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(dataSize),
+            alignment: MemoryLayout<AudioUnitCocoaViewInfo>.alignment
+        )
+        defer { rawPtr.deallocate() }
+
+        let getStatus = AudioUnitGetProperty(
+            audioUnit,
+            kAudioUnitProperty_CocoaUI,
+            kAudioUnitScope_Global,
+            0,
+            rawPtr,
+            &dataSize
+        )
+
+        guard getStatus == noErr else {
+            return nil
+        }
+
+        let viewInfo = rawPtr.bindMemory(
+            to: AudioUnitCocoaViewInfo.self,
+            capacity: 1
+        ).pointee
+
+        let bundleURL = viewInfo.mCocoaAUViewBundleLocation.takeUnretainedValue() as URL
+        let className = viewInfo.mCocoaAUViewClass.takeUnretainedValue() as String
+
+        guard let bundle = Bundle(url: bundleURL) else {
+            return nil
+        }
+
+        let bundleStart = HostTimeClock.nowTicks()
+        if !bundle.isLoaded && !bundle.load() {
+            return nil
+        }
+        let bundleLoadMs = HostTimeClock.milliseconds(from: bundleStart)
+
+        guard let factoryClass = bundle.classNamed(className) as? NSObject.Type else {
+            return nil
+        }
+
+        let factory = factoryClass.init()
+        let selector = NSSelectorFromString("uiViewForAudioUnit:withSize:")
+        guard factory.responds(to: selector) else {
+            return nil
+        }
+
+        typealias CreateViewIMP = @convention(c) (
+            AnyObject,
+            Selector,
+            AudioUnit,
+            NSSize
+        ) -> Unmanaged<NSView>?
+
+        let imp = factory.method(for: selector)
+        let createView = unsafeBitCast(imp, to: CreateViewIMP.self)
+
+        let createStart = HostTimeClock.nowTicks()
+        let view = createView(
+            factory,
+            selector,
+            audioUnit,
+            NSSize(width: 800, height: 560)
+        )?.takeUnretainedValue()
+        let createViewMs = HostTimeClock.milliseconds(from: createStart)
+
+        if bundleLoadMs >= 80.0 || createViewMs >= 80.0 {
+            PerfLogger.shared.log(String(
+                format: "[PERF GUI] CocoaUI '%@' class=%@ bundleLoad=%.1fms uiView=%.1fms",
+                title, className, bundleLoadMs, createViewMs
+            ))
+        }
+
+        return view
+    }
+}
 
 // MARK: - Audio Feedback Bridge
 
@@ -13,18 +500,51 @@ private final class AudioFeedbackBridge {
     private let capacity = 32768
     private let mask: UInt32 = 32767
     private let minimumDelayFrames: UInt32 = 1024
+    private let maxBufferedFrames: UInt32 = 6144
 
     private let leftBuffer: UnsafeMutablePointer<Float>
     private let rightBuffer: UnsafeMutablePointer<Float>
 
-    private var writeIndex: Int32 = 0
-    private var readIndex: Int32 = 0
+    private let writeIndex = AtomicInt32Box(0)
+    private let readIndex = AtomicInt32Box(0)
+
+    // Telemetria lock-free (safe su thread real-time audio)
+    private let captureOverrunCount = AtomicInt32Box()
+    private let renderUnderrunCount = AtomicInt32Box()
+    private let renderSkipCount = AtomicInt32Box()
+    private let renderSkippedFrames = AtomicInt32Box()
+    private let softLimitHitCount = AtomicInt32Box()
+    private let nonFiniteHitCount = AtomicInt32Box()
+    private let maxCaptureUs = AtomicInt32Box()
+    private let maxRenderUs = AtomicInt32Box()
+    private let slowCaptureCount = AtomicInt32Box()
+    private let slowRenderCount = AtomicInt32Box()
+    private let renderJitterCount = AtomicInt32Box()
+    private let maxRenderGapMsTenths = AtomicInt32Box()
+    private let lastBufferedFrames = AtomicInt32Box()
+    private let activeSignalFlag = AtomicInt32Box()
+    private let resetGeneration = AtomicInt32Box(1)
+
+    private var captureSeenResetGen: Int32 = 0
+    private var silentCaptureFrames: Int = 0
+    private var renderSeenResetGen: Int32 = 0
+    private var lastRenderStartTicks: UInt64 = 0
+    private var lastReportTicks: UInt64 = 0
 
     lazy var sourceNode: AVAudioSourceNode = {
-        [unowned self] in
+        AVAudioSourceNode(format: self.format) {
+            [weak self] isSilence, _, frameCount, outputData in
 
-        return AVAudioSourceNode(format: self.format) {
-            [unowned self] isSilence, _, frameCount, outputData in
+            guard let self = self else {
+                let buffers = UnsafeMutableAudioBufferListPointer(outputData)
+                for buffer in buffers {
+                    if let data = buffer.mData {
+                        memset(data, 0, Int(buffer.mDataByteSize))
+                    }
+                }
+                isSilence.pointee = true
+                return noErr
+            }
 
             return self.render(
                 isSilence: isSilence,
@@ -35,10 +555,10 @@ private final class AudioFeedbackBridge {
     }()
 
     lazy var sinkNode: AVAudioSinkNode = {
-        [unowned self] in
+        AVAudioSinkNode {
+            [weak self] _, frameCount, inputData in
 
-        return AVAudioSinkNode {
-            [unowned self] _, frameCount, inputData in
+            guard let self = self else { return noErr }
 
             return self.capture(
                 frameCount: frameCount,
@@ -67,9 +587,17 @@ private final class AudioFeedbackBridge {
             repeating: 0,
             count: capacity
         )
+
+        let byteCount = capacity * MemoryLayout<Float>.size
+        _ = mlock(leftBuffer, byteCount)
+        _ = mlock(rightBuffer, byteCount)
     }
 
     deinit {
+        let byteCount = capacity * MemoryLayout<Float>.size
+        _ = munlock(leftBuffer, byteCount)
+        _ = munlock(rightBuffer, byteCount)
+
         leftBuffer.deinitialize(count: capacity)
         rightBuffer.deinitialize(count: capacity)
 
@@ -77,38 +605,110 @@ private final class AudioFeedbackBridge {
         rightBuffer.deallocate()
     }
 
-    private func atomicLoad(
-        _ value: inout Int32
-    ) -> Int32 {
-        return OSAtomicAdd32Barrier(0, &value)
-    }
-
-    private func atomicStore(
-        _ newValue: Int32,
-        to value: inout Int32
-    ) {
-        while true {
-            let oldValue = atomicLoad(&value)
-
-            if OSAtomicCompareAndSwap32Barrier(
-                oldValue,
-                newValue,
-                &value
-            ) {
-                return
-            }
-        }
-    }
-
     func reset() {
-        atomicStore(0, to: &writeIndex)
-        atomicStore(0, to: &readIndex)
+        writeIndex.store(0)
+        readIndex.store(0)
+
+        let byteCount = capacity * MemoryLayout<Float>.size
+        memset(leftBuffer, 0, byteCount)
+        memset(rightBuffer, 0, byteCount)
+
+        let nextGen = resetGeneration.load() &+ 1
+        resetGeneration.store(nextGen == 0 ? 1 : nextGen)
+        activeSignalFlag.store(0)
+        lastBufferedFrames.store(0)
+        _ = captureOverrunCount.exchangeZero()
+        _ = renderUnderrunCount.exchangeZero()
+        _ = renderSkipCount.exchangeZero()
+        _ = renderSkippedFrames.exchangeZero()
+        _ = softLimitHitCount.exchangeZero()
+        _ = nonFiniteHitCount.exchangeZero()
+        _ = maxCaptureUs.exchangeZero()
+        _ = maxRenderUs.exchangeZero()
+        _ = slowCaptureCount.exchangeZero()
+        _ = slowRenderCount.exchangeZero()
+        _ = renderJitterCount.exchangeZero()
+        _ = maxRenderGapMsTenths.exchangeZero()
+    }
+
+    func flushDiagnosticsIfNeeded(nowTicks: UInt64 = HostTimeClock.nowTicks()) {
+        let sinceLastMs = lastReportTicks == 0 ? 1000.0 : HostTimeClock.milliseconds(from: lastReportTicks, to: nowTicks)
+        guard sinceLastMs >= 450.0 else { return }
+
+        let overruns = captureOverrunCount.exchangeZero()
+        let underruns = renderUnderrunCount.exchangeZero()
+        let skips = renderSkipCount.exchangeZero()
+        let skippedFrames = renderSkippedFrames.exchangeZero()
+        let softLimits = softLimitHitCount.exchangeZero()
+        let nonFinites = nonFiniteHitCount.exchangeZero()
+        let capUs = maxCaptureUs.exchangeZero()
+        let renUs = maxRenderUs.exchangeZero()
+        let slowCap = slowCaptureCount.exchangeZero()
+        let slowRen = slowRenderCount.exchangeZero()
+        let jitters = renderJitterCount.exchangeZero()
+        let maxGapMs = Double(maxRenderGapMsTenths.exchangeZero()) / 10.0
+        let bufFrames = lastBufferedFrames.load()
+
+        let hasAnomaly = overruns > 0 ||
+            underruns > 0 ||
+            skips > 0 ||
+            softLimits > 0 ||
+            nonFinites > 0 ||
+            slowCap > 0 ||
+            slowRen > 0 ||
+            jitters > 0
+
+        guard hasAnomaly else { return }
+        lastReportTicks = nowTicks
+
+        PerfLogger.shared.log(String(
+            format: "[GLITCH FEEDBACK] underrun=%d overrun=%d skip=%d(%d fr) buf=%d/%d softLimit=%d nan=%d maxRT(cap=%dus,ren=%dus slow=%d/%d) jitter=%d(max=%.1fms)",
+            underruns,
+            overruns,
+            skips,
+            skippedFrames,
+            bufFrames,
+            maxBufferedFrames,
+            softLimits,
+            nonFinites,
+            capUs,
+            renUs,
+            slowCap,
+            slowRen,
+            jitters,
+            maxGapMs
+        ))
+    }
+
+    @inline(__always)
+    private func sanitizeAndSoftLimit(_ sample: Float) -> Float {
+        guard sample.isFinite else {
+            nonFiniteHitCount.increment()
+            return 0.0
+        }
+
+        let absVal = abs(sample)
+        let threshold: Float = 0.7
+        if absVal <= threshold {
+            return sample
+        }
+
+        softLimitHitCount.increment()
+        let headroom: Float = 0.28
+        let compressed = threshold + headroom * tanhf((absVal - threshold) / headroom)
+        return sample >= 0.0 ? compressed : -compressed
     }
 
     private func capture(
         frameCount: AVAudioFrameCount,
         inputData: UnsafePointer<AudioBufferList>
     ) -> OSStatus {
+        let startTicks = HostTimeClock.nowTicks()
+        let gen = resetGeneration.load()
+        if gen != captureSeenResetGen {
+            captureSeenResetGen = gen
+            silentCaptureFrames = 0
+        }
 
         let buffers = UnsafeMutableAudioBufferListPointer(
             UnsafeMutablePointer(mutating: inputData)
@@ -117,34 +717,74 @@ private final class AudioFeedbackBridge {
         guard buffers.count >= 2,
               let leftData = buffers[0].mData,
               let rightData = buffers[1].mData else {
-            return kAudio_ParamError
+            return noErr
         }
+
+        let floatSize = MemoryLayout<Float>.size
+        let safeFrames = min(
+            Int(frameCount),
+            min(
+                Int(buffers[0].mDataByteSize) / floatSize,
+                Int(buffers[1].mDataByteSize) / floatSize
+            )
+        )
+
+        guard safeFrames > 0 else { return noErr }
 
         let leftInput = leftData.assumingMemoryBound(to: Float.self)
         let rightInput = rightData.assumingMemoryBound(to: Float.self)
 
-        var nextWrite = atomicLoad(&writeIndex)
-        let currentRead = atomicLoad(&readIndex)
+        var nextWrite = writeIndex.load()
+        let currentRead = readIndex.load()
+        var sawAudioInBuffer = false
+        var overrunOccurred = false
 
-        for frame in 0..<Int(frameCount) {
+        for frame in 0..<safeFrames {
             let usedFrames =
                 UInt32(bitPattern: nextWrite) &- UInt32(bitPattern: currentRead)
 
             if usedFrames >= UInt32(capacity) {
-                continue
+                overrunOccurred = true
+                break
             }
 
             let position = Int(
                 UInt32(bitPattern: nextWrite) & mask
             )
 
-            leftBuffer[position] = leftInput[frame]
-            rightBuffer[position] = rightInput[frame]
+            let rawL = leftInput[frame]
+            let rawR = rightInput[frame]
+            if (rawL.isFinite && abs(rawL) > 0.0001) || (rawR.isFinite && abs(rawR) > 0.0001) {
+                sawAudioInBuffer = true
+            }
+
+            leftBuffer[position] = sanitizeAndSoftLimit(rawL)
+            rightBuffer[position] = sanitizeAndSoftLimit(rawR)
 
             nextWrite = nextWrite &+ 1
         }
 
-        atomicStore(nextWrite, to: &writeIndex)
+        writeIndex.store(nextWrite)
+
+        if overrunOccurred {
+            captureOverrunCount.increment()
+        }
+
+        if sawAudioInBuffer {
+            silentCaptureFrames = 0
+            activeSignalFlag.store(1)
+        } else {
+            silentCaptureFrames += safeFrames
+            if silentCaptureFrames >= 88200 {
+                activeSignalFlag.store(0)
+            }
+        }
+
+        let elapsedUs = Int32(min(Double(Int32.max - 1), HostTimeClock.microseconds(from: startTicks)))
+        maxCaptureUs.updateMax(elapsedUs)
+        if elapsedUs >= 2000 {
+            slowCaptureCount.increment()
+        }
 
         return noErr
     }
@@ -154,54 +794,127 @@ private final class AudioFeedbackBridge {
         frameCount: AVAudioFrameCount,
         outputData: UnsafeMutablePointer<AudioBufferList>
     ) -> OSStatus {
+        let startTicks = HostTimeClock.nowTicks()
+        let gen = resetGeneration.load()
+        if gen != renderSeenResetGen {
+            renderSeenResetGen = gen
+            lastRenderStartTicks = 0
+        }
 
         let buffers = UnsafeMutableAudioBufferListPointer(outputData)
 
         guard buffers.count >= 2,
               let leftData = buffers[0].mData,
               let rightData = buffers[1].mData else {
-            return kAudio_ParamError
+            for buffer in buffers {
+                if let data = buffer.mData {
+                    memset(data, 0, Int(buffer.mDataByteSize))
+                }
+            }
+            isSilence.pointee = true
+            return noErr
         }
+
+        let floatSize = MemoryLayout<Float>.size
+        let safeFrames = min(
+            Int(frameCount),
+            min(
+                Int(buffers[0].mDataByteSize) / floatSize,
+                Int(buffers[1].mDataByteSize) / floatSize
+            )
+        )
+
+        guard safeFrames > 0 else {
+            for buffer in buffers {
+                if let data = buffer.mData {
+                    memset(data, 0, Int(buffer.mDataByteSize))
+                }
+            }
+            isSilence.pointee = true
+            return noErr
+        }
+
+        if lastRenderStartTicks != 0 && format.sampleRate > 0 {
+            let actualMs = HostTimeClock.milliseconds(from: lastRenderStartTicks, to: startTicks)
+            let expectedMs = (Double(safeFrames) / format.sampleRate) * 1000.0
+            let thresholdMs = max(expectedMs * 1.9, expectedMs + 15.0)
+            if actualMs > thresholdMs {
+                renderJitterCount.increment()
+                let tenths = Int32(min(Double(Int32.max - 1), actualMs * 10.0))
+                maxRenderGapMsTenths.updateMax(tenths)
+            }
+        }
+        lastRenderStartTicks = startTicks
 
         let leftOutput = leftData.assumingMemoryBound(to: Float.self)
         let rightOutput = rightData.assumingMemoryBound(to: Float.self)
 
-        let currentRead = atomicLoad(&readIndex)
-        let currentWrite = atomicLoad(&writeIndex)
+        var nextRead = readIndex.load()
+        let currentWrite = writeIndex.load()
 
-        let availableFrames =
-            UInt32(bitPattern: currentWrite) &- UInt32(bitPattern: currentRead)
+        let rawAvailable =
+            UInt32(bitPattern: currentWrite) &- UInt32(bitPattern: nextRead)
+        var availableFrames = min(UInt32(capacity), rawAvailable)
+
+        let targetKeep = min(
+            maxBufferedFrames,
+            minimumDelayFrames + UInt32(safeFrames)
+        )
+        if availableFrames > maxBufferedFrames,
+           availableFrames > targetKeep {
+            let skipFrames = availableFrames - targetKeep
+            nextRead = nextRead &+ Int32(bitPattern: skipFrames)
+            availableFrames -= skipFrames
+            renderSkipCount.increment()
+            renderSkippedFrames.add(Int32(min(UInt32(Int32.max - 1), skipFrames)))
+        }
+
+        lastBufferedFrames.store(Int32(min(UInt32(Int32.max - 1), availableFrames)))
 
         let readableFrames = availableFrames > minimumDelayFrames
             ? availableFrames - minimumDelayFrames
             : 0
 
         let framesToRead = min(
-            UInt32(frameCount),
+            UInt32(safeFrames),
             readableFrames
         )
 
-        var nextRead = currentRead
-
-        for frame in 0..<Int(frameCount) {
-            if UInt32(frame) < framesToRead {
-                let position = Int(
-                    UInt32(bitPattern: nextRead) & mask
-                )
-
-                leftOutput[frame] = leftBuffer[position]
-                rightOutput[frame] = rightBuffer[position]
-
-                nextRead = nextRead &+ 1
-            } else {
-                leftOutput[frame] = 0
-                rightOutput[frame] = 0
-            }
+        if Int(framesToRead) < safeFrames && activeSignalFlag.load() == 1 {
+            renderUnderrunCount.increment()
         }
 
-        atomicStore(nextRead, to: &readIndex)
+        let copyCount = Int(framesToRead)
+        for frame in 0..<copyCount {
+            let position = Int(
+                UInt32(bitPattern: nextRead) & mask
+            )
+
+            let leftSample = leftBuffer[position]
+            let rightSample = rightBuffer[position]
+            leftOutput[frame] = leftSample.isFinite ? leftSample : 0.0
+            rightOutput[frame] = rightSample.isFinite ? rightSample : 0.0
+
+            nextRead = nextRead &+ 1
+        }
+
+        if copyCount < safeFrames {
+            let zeroBytes = (safeFrames - copyCount) * floatSize
+            memset(leftOutput.advanced(by: copyCount), 0, zeroBytes)
+            memset(rightOutput.advanced(by: copyCount), 0, zeroBytes)
+        }
+
+        if copyCount > 0 {
+            readIndex.store(nextRead)
+        }
 
         isSilence.pointee = ObjCBool(framesToRead == 0)
+
+        let elapsedUs = Int32(min(Double(Int32.max - 1), HostTimeClock.microseconds(from: startTicks)))
+        maxRenderUs.updateMax(elapsedUs)
+        if elapsedUs >= 2000 {
+            slowRenderCount.increment()
+        }
 
         return noErr
     }
@@ -215,6 +928,17 @@ enum AuxEffectType: String, CaseIterable, Identifiable {
     case distortion = "Distortion"
 
     var id: String { rawValue }
+
+    var defaultDisplayName: String {
+        switch self {
+        case .reverb:
+            return "Default Reverb"
+        case .delay:
+            return "Default Delay"
+        case .distortion:
+            return "Default Distortion"
+        }
+    }
 }
 
 class LiveStemBackend: ObservableObject {
@@ -230,14 +954,37 @@ class LiveStemBackend: ObservableObject {
     @Published var channels: [AudioChannelStrip] = []
 
     // Playlist Stem Pack
+    private static let customStemPacksDirectoryDefaultsKey = "LiveStemPlayer.customStemPacksDirectoryPath"
     @Published var availablePacks: [StemPackItem] = []
     @Published var highlightedPackIndex: Int = 0
     @Published var loadedPackName: String = "Nessun pack"
+    @Published var loadedPackURL: URL? = nil
     @Published var isPlaying: Bool = false
+    @Published var isLoadingPack: Bool = false
+    @Published private(set) var activePackBPM: Double = 120.0
+    @Published private(set) var activePackTrimSeconds: Double = 0.0
+    @Published private(set) var hasAnyLoadedStem: Bool = false
+    @Published private(set) var packSaveMessage: String? = nil
+    @Published private(set) var packSaveIsError: Bool = false
+    @Published private(set) var stemPacksDirectoryPath: String = ""
+    @Published private(set) var isUsingCustomStemPacksDirectory: Bool = false
+    @Published private(set) var stemPacksDirectoryError: String? = nil
+    private var bpmTapTimestamps: [UInt64] = []
+    private var bpmPersistWorkItem: DispatchWorkItem?
 
-    // PAD FX
-    let masterFXNode = AVAudioUnitReverb()
-    let masterFXMixer = AVAudioMixerNode()
+    // MARK: - MASTER FX (Post-MainMixer Output)
+
+    private var masterFXNode: AVAudioUnit?
+    private var masterFXInputFormat: AVAudioFormat?
+    private var masterFXOutputFormat: AVAudioFormat?
+    @Published private(set) var masterPluginName: String?
+    @Published private(set) var masterPluginError: String?
+
+    private var masterPluginLoadRequestID = UUID()
+
+    private let masterPluginInputAdapter = AVAudioMixerNode()
+    private let masterPluginOutputAdapter = AVAudioMixerNode()
+    private let masterPostFXMixer = AVAudioMixerNode()
 
     // MARK: - AUX Effect Selection
 
@@ -249,6 +996,8 @@ class LiveStemBackend: ObservableObject {
 
     // Plugin Audio Unit selezionato per AUX1
     private var aux1CustomFXNode: AVAudioUnit?
+    private var aux1CustomInputFormat: AVAudioFormat?
+    private var aux1CustomOutputFormat: AVAudioFormat?
     @Published private(set) var aux1PluginName: String?
     @Published private(set) var aux1PluginError: String?
 
@@ -263,6 +1012,8 @@ class LiveStemBackend: ObservableObject {
 
     // Plugin Audio Unit selezionato per AUX2
     private var aux2CustomFXNode: AVAudioUnit?
+    private var aux2CustomInputFormat: AVAudioFormat?
+    private var aux2CustomOutputFormat: AVAudioFormat?
     @Published private(set) var aux2PluginName: String?
     @Published private(set) var aux2PluginError: String?
 
@@ -278,7 +1029,7 @@ class LiveStemBackend: ObservableObject {
         didSet { applyAux1Parameters() }
     }
 
-    @Published var aux1DelayTime: Double = 0.4 {
+    @Published var aux1DelayTime: Double = 0.254 {
         didSet { applyAux1Parameters() }
     }
 
@@ -308,7 +1059,7 @@ class LiveStemBackend: ObservableObject {
         didSet { applyAux2Parameters() }
     }
 
-    @Published var aux2DelayTime: Double = 0.4 {
+    @Published var aux2DelayTime: Double = 0.254 {
         didSet { applyAux2Parameters() }
     }
 
@@ -332,43 +1083,612 @@ class LiveStemBackend: ObservableObject {
         didSet { applyAux2Parameters() }
     }
 
-    // Fader dedicati ai due canali di ritorno
-    private let aux1ReturnFaderMixer = AVAudioMixerNode()
-    private let aux2ReturnFaderMixer = AVAudioMixerNode()
+    private var meterTimer: Timer?
+    private var uiTimerTickCounter: Int = 0
+    private let masterLeftMeterAccumulator = MeterPeakAccumulator()
+    private let masterRightMeterAccumulator = MeterPeakAccumulator()
+    private var isMasterMeterTapInstalled: Bool = false
+
+    private let mainThreadWatchdog = MainThreadWatchdog()
+    private let coreAudioMonitor = CoreAudioGlitchMonitor()
+    private let masterTapGlitchTracker = AudioTapGlitchTracker(label: "MASTER OUT")
+    private var lastMeterTimerTicks: UInt64 = 0
+    private var aux2ObserverWindowStartTicks: UInt64 = 0
+    private var aux2ObserverBurstCount: Int = 0
+
+    let masterLeftMeter: ChannelMeterModel
+    let masterRightMeter: ChannelMeterModel
 
     // Bridge per il feedback incrociato.
     // CH7 -> AUX2
-    // CH8 -> AUX1
     private lazy var ch7Feedback = AudioFeedbackBridge(
         format: stereoFormat
     )
 
-    private lazy var ch8Feedback = AudioFeedbackBridge(
-        format: stereoFormat
-    )
+    private var aux2TimeParameter: AUParameter?
+    private var aux2FeedbackParameter: AUParameter?
+    private var aux2TimeBounds: (min: Float, max: Float) = (0.0, 1.0)
+    private var aux2TimeCurve: [(auValue: Float, ms: Float)] = []
+    private var aux2ObservedParameterTree: AUParameterTree?
+    private var aux2ParameterObserverToken: AUParameterObserverToken?
+    private var isSyncingAux2PluginKnobs: Bool = false
+    private var isApplyingLoadedAuxParameters: Bool = false
+    private var lastControllerAux2TimeWriteTicks: UInt64 = 0
+    private var lastControllerAux2FeedbackWriteTicks: UInt64 = 0
 
+    private var latencyCriticalActivity: NSObjectProtocol?
     private var isEngineRunning: Bool = false
-    private var lastLeftArrowTime: Date?
-    private let doublePressThreshold: TimeInterval = 1.2
+    private var isReconfiguringAudioGraph: Bool = false
+    private var packLoadGeneration = UUID()
+    private let packLoadGenerationLock = NSLock()
+    private let packDecodeQueue = DispatchQueue(
+        label: "com.livestemplayer.packdecode",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let packDecodeSemaphore = DispatchSemaphore(value: 2)
+    private var configChangeObserver: NSObjectProtocol?
+
+    private func setCurrentPackLoadGeneration(_ id: UUID) {
+        packLoadGenerationLock.lock()
+        packLoadGeneration = id
+        packLoadGenerationLock.unlock()
+    }
+
+    private func isCurrentPackLoadGeneration(_ id: UUID) -> Bool {
+        packLoadGenerationLock.lock()
+        let current = packLoadGeneration
+        packLoadGenerationLock.unlock()
+        return current == id
+    }
 
     // CoreMIDI
     private var midiClient = MIDIClientRef()
     private var midiInputPort = MIDIPortRef()
+    private var connectedMIDISources = Set<MIDIEndpointRef>()
     private var pressedEffectNotes: Set<UInt8> = []
+    private let midiPendingLock = NSLock()
+    private var pendingContinuousCCValues: [UInt16: UInt8] = [:]
+    private var pendingContinuousCCOrder: [UInt16] = []
+    private var pendingDiscreteMIDI: [(type: UInt8, number: UInt8, value: UInt8, arrivalTicks: UInt64)] = []
+    private var pendingMIDIFirstArrivalTicks: UInt64 = 0
+    private var pendingMIDIIncomingCount: Int = 0
+    private var isMIDIDrainScheduled: Bool = false
 
     private var midiOutputPort = MIDIPortRef()
     private var midiDestination = MIDIEndpointRef()
+    private let midiOutputQueue = DispatchQueue(
+        label: "com.livestemplayer.midiout",
+        qos: .userInteractive
+    )
 
     private let midiTemplate: UInt8 = 2
     private var channelStateSubscriptions = Set<AnyCancellable>()
+    private let pluginWindowManager = PluginGUIWindowManager()
+
+    private static let defaultPadConfig = FXSlotConfiguration(
+        builtInEffectRawValue: AuxEffectType.reverb.rawValue,
+        pluginName: "MetaFlanger (m->s)",
+        componentDescription: AudioComponentDescriptorData(
+            componentType: 1635083896,
+            componentSubType: 1179405912,
+            componentManufacturer: 1802721110
+        ),
+        fullStateData: Data(
+            base64Encoded: "YnBsaXN0MDDYAQIDBAUGBwgJCgsTFBUWF1R0eXBlVG5hbWVcZWxlbWVudC1uYW1lV3N1YnR5cGVaV2F2ZXNfWFBzdFRkYXRhV3ZlcnNpb25cbWFudWZhY3R1cmVyEmF1ZnheTXV0cm9uIEJpcGhhc2XSDA0OEVExUTLRDxBRMF5NYWluIElucHV0IEJ1c9EPEl8QD01haW4gT3V0cHV0IEJ1cxJGTE5YTxEDqgAAA6oAAAAEAAAAAUZMTlhzZXRBAAADilhQc3Q8UHJlc2V0Q2h1bmtYTUxUcmVlIHZlcnNpb249IjIiPgogICAgPFByZXNldCBOYW1lPSJNdXRyb24gQmlwaGFzZSIgR2VuZXJpY1R5cGU9IkZMTkciPgogICAgICAgIDxQcmVzZXRIZWFkZXI+CiAgICAgICAgICAgIDxQbHVnaW5OYW1lPk1ldGFGbGFuZ2VyPC9QbHVnaW5OYW1lPgogICAgICAgICAgICA8UGx1Z2luU3ViQ29tcD5GTE5YPC9QbHVnaW5TdWJDb21wPgogICAgICAgICAgICA8UGx1Z2luVmVyc2lvbj4xMi4wLjA8L1BsdWdpblZlcnNpb24+CiAgICAgICAgICAgIDxBY3RpdmVTZXR1cD5TRVRVUF9BPC9BY3RpdmVTZXR1cD4KICAgICAgICAgICAgPFJlYWRPbmx5PnRydWU8L1JlYWRPbmx5PgogICAgICAgIDwvUHJlc2V0SGVhZGVyPgogICAgICAgIDxQcmVzZXREYXRhIFNldHVwPSJTRVRVUF9BIiBTZXR1cE5hbWU9Ik11dHJvbiBCaXBoYXNlIj4KICAgICAgICAgICAgPFBhcmFtZXRlcnMgVHlwZT0iUmVhbFdvcmxkIj4wLjExOTk5OTk5OTk5OTk5OTk5NTU2IDAuMTAwMDAwMDAwMDAwMDAwMDA1NTUgMCAxIDkgMC44MDAwMDAwMDAwMDAwMDAwNDQ0MSAxIDAuNDAwMDAwMDAwMDAwMDAwMDIyMiAxIDEuMTk5OTk5OTk5OTk5OTk5OTU1NgoxIDAgKiAqIDE4MCAwICogKiAqCjEgMSAwIDAgMSAqIDwvUGFyYW1ldGVycz4KICAgICAgICA8L1ByZXNldERhdGE+CiAgICAgICAgPFByZXNldERhdGEgU2V0dXA9IlNFVFVQX0IiPgogICAgICAgICAgICA8UGFyYW1ldGVycyBUeXBlPSJSZWFsV29ybGQiPjEgMC4yMDAwMDAwMDAwMDAwMDAwMTExIDAgMCAyLjIwMDAwMDAwMDAwMDAwMDE3NzYgMC41IDAgMC41IDAgMQoxIDAgKiAqIDAgMCAqICogKgowIDAgMCAwIDEgKiA8L1BhcmFtZXRlcnM+CiAgICAgICAgPC9QcmVzZXREYXRhPgogICAgPC9QcmVzZXQ+CjwvUHJlc2V0Q2h1bmtYTUxUcmVlPgpdAAIATxCUAAAAAAAAAAAAAAARAAAAAEQ1AAAAAAABQvAAAAAAAAJDtIAAAAAAA0PIAAAAAAAEQ/oAAAAAAAVESAAAAAAABj+AAAAAAAAHP4AAAAAAAAgAAAAAAAAACT+AAAAAAAAKQ+qAAAAAAAs/gAAAAAAADER6AAAAAAANP4AAAAAAAA4/gAAAAAAADwAAAAAAAAAQAAAAABAAEmtzV1YACAAZAB4AIwAwADgAQwBIAFAAXQBiAHEAdgB4AHoAfQB/AI4AkQCjAKgEVgTtBO8AAAAAAAACAQAAAAAAAAAYAAAAAAAAAAAAAAAAAAAE9A==",
+            options: .ignoreUnknownCharacters
+        )
+    )
+
+    private static let defaultAux1Config = FXSlotConfiguration(
+        builtInEffectRawValue: AuxEffectType.reverb.rawValue,
+        pluginName: "Convology XT",
+        componentDescription: AudioComponentDescriptorData(
+            componentType: 1635083896,
+            componentSubType: 1129732180,
+            componentManufacturer: 1231901285
+        ),
+        fullStateData: Data(
+            base64Encoded: "YnBsaXN0MDDYAQIDBAUGBwgJCgsTFBUWF1dzdWJ0eXBlVG5hbWVcZWxlbWVudC1uYW1lXG1hbnVmYWN0dXJlcl8QD2p1Y2VQbHVnaW5TdGF0ZVR0eXBlV3ZlcnNpb25UZGF0YRJDVlhUWFVudGl0bGVk0gwNDhFRMVEy0Q8QUTBVSW5wdXTRDxJWT3V0cHV0EkltUmVPEQYYVkMyIQ8GAAA8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCI/PiA8cHJlc2V0IHByZXNldFBhdGg9IkZhY3RvcnkgTGlicmFyeS9TcHJpbmdzIEFtcHMgQ29tYmluZWQvNjM2IFNwcmluZyAtIFRhbmRlbSBTdGVyZW8iPjx2ZXJzaW9uPjEyMDwvdmVyc2lvbj48cGFyYW1zPjxwYXJhbSBpbmRleD0iMCIgdmFsdWU9IjEuMCIvPjxwYXJhbSBpbmRleD0iMSIgdmFsdWU9IjEuMCIvPjxwYXJhbSBpbmRleD0iMiIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iMyIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iNCIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iNSIgdmFsdWU9IjEuMCIvPjxwYXJhbSBpbmRleD0iNiIgdmFsdWU9IjAuNSIvPjxwYXJhbSBpbmRleD0iNyIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iOCIgdmFsdWU9IjAuNSIvPjxwYXJhbSBpbmRleD0iOSIgdmFsdWU9IjEuMCIvPjxwYXJhbSBpbmRleD0iMTAiIHZhbHVlPSIxLjAiLz48cGFyYW0gaW5kZXg9IjExIiB2YWx1ZT0iMC4wIi8+PHBhcmFtIGluZGV4PSIxMiIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iMTMiIHZhbHVlPSIyMC4wIi8+PHBhcmFtIGluZGV4PSIxNCIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iMTUiIHZhbHVlPSIwLjAiLz48cGFyYW0gaW5kZXg9IjE2IiB2YWx1ZT0iMS4wIi8+PHBhcmFtIGluZGV4PSIxNyIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iMTgiIHZhbHVlPSIxLjAiLz48cGFyYW0gaW5kZXg9IjE5IiB2YWx1ZT0iMS4wIi8+PHBhcmFtIGluZGV4PSIyMCIgdmFsdWU9IjEuMCIvPjxwYXJhbSBpbmRleD0iMjEiIHZhbHVlPSIxLjAiLz48cGFyYW0gaW5kZXg9IjIyIiB2YWx1ZT0iMS4wIi8+PHBhcmFtIGluZGV4PSIyMyIgdmFsdWU9IjEuMCIvPjxwYXJhbSBpbmRleD0iMjQiIHZhbHVlPSIxLjAiLz48cGFyYW0gaW5kZXg9IjI1IiB2YWx1ZT0iMS4wIi8+PHBhcmFtIGluZGV4PSIyNiIgdmFsdWU9IjEuMCIvPjxwYXJhbSBpbmRleD0iMjciIHZhbHVlPSIxLjAiLz48cGFyYW0gaW5kZXg9IjI4IiB2YWx1ZT0iMS4wIi8+PHBhcmFtIGluZGV4PSIyOSIgdmFsdWU9IjEuMCIvPjxwYXJhbSBpbmRleD0iMzAiIHZhbHVlPSIwLjAiLz48cGFyYW0gaW5kZXg9IjMxIiB2YWx1ZT0iMC4wIi8+PHBhcmFtIGluZGV4PSIzMiIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iMzMiIHZhbHVlPSIwLjAiLz48cGFyYW0gaW5kZXg9IjM0IiB2YWx1ZT0iMC4wIi8+PHBhcmFtIGluZGV4PSIzNSIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iMzYiIHZhbHVlPSIwLjAiLz48cGFyYW0gaW5kZXg9IjM3IiB2YWx1ZT0iMC4wIi8+PHBhcmFtIGluZGV4PSIzOCIgdmFsdWU9IjAuMCIvPjxwYXJhbSBpbmRleD0iMzkiIHZhbHVlPSIwLjAiLz48cGFyYW0gaW5kZXg9IjQwIiB2YWx1ZT0iMC4wIi8+PHBhcmFtIGluZGV4PSI0MSIgaW5kZXg9IjAuNSIvPjwvcGFyYW1zPjxmaWxlPkZhY3RvcnkgTGlicmFyeS9TcHJpbmdzIEFtcHMgQ29tYmluZWQvNjM2IFNwcmluZyAtIFRhbmRlbSBTdGVyZW8uY252eHdhdjwvZmlsZT48L3ByZXNldD4AEmF1ZngQAE8RAVwAAAAAAAAAAAAAACoAAAAwP4AAAAAAADE+zMzNAAAAMj8AAAAAAAAzAAAAAAAAADQAAAAAAAAANT8AAAAAAAA2PwAAAAAAADcAAAAAAAAAOD8AAAAAAAA5P0TEZgAABh8/AAAAAAAGIAAAAAAAAAYhAAAAAAAABiI/gAAAAAAGIwAAAAAAAAYkPwAAAAAABiU/gAAAAAAGJgAAAAAAAAYnPwAAAAAABig/RMRmAAAGPj9ExGYAAAY/P0TEZgAABkA/RMRmAAAGQT9ExGYAAAZCP0TEZgAABkM/RMRmAAAGRD9ExGYAAAZFP0TEZgAABkY/RMRmAAAGRz9ExGYAAAZdPwAAAAAABl4/AAAAAAAGXz8AAAAAAAZgPwAAAAAABmE/AAAAAAAGYj8AAAAAAAZjPwAAAAAABmQ/AAAAAAAGZT8AAAAAAAZmPwAAAAAABnw/AAAAAAAGfT8AAAAACAAZACEAJgAzAEAAUgBXAF8AZABpAHIAdwB5AHsAfgCAAIYAiQCQAJUGsQa2BrgAAAAAAAACAQAAAAAAAAAYAAAAAAAAAAAAAAAAAAAIGA==",
+            options: .ignoreUnknownCharacters
+        )
+    )
+
+    private static let defaultAux2Config = FXSlotConfiguration(
+        builtInEffectRawValue: AuxEffectType.delay.rawValue,
+        pluginName: "J37 (s)",
+        componentDescription: AudioComponentDescriptorData(
+            componentType: 1635083896,
+            componentSubType: 1412642643,
+            componentManufacturer: 1802721110
+        ),
+        fullStateData: Data(
+            base64Encoded: "YnBsaXN0MDDYAQIDBAUGBwgJCgsTFBUWF1dzdWJ0eXBlVG5hbWVcZWxlbWVudC1uYW1lXG1hbnVmYWN0dXJlclR0eXBlV3ZlcnNpb25aV2F2ZXNfWFBzdFRkYXRhElQzN1NYVW50aXRsZWTSDA0OEVExUTLRDxBRMF5NYWluIElucHV0IEJ1c9EPEl8QD01haW4gT3V0cHV0IEJ1cxJrc1dWEmF1ZngQAE8RC5UAAAuVAAAABAAAAAFUMzdTc2V0QQAAC3VYUHN0PFByZXNldENodW5rWE1MVHJlZSB2ZXJzaW9uPSIyIj4KICAgIDxQcmVzZXQgTmFtZT0iIiBHZW5lcmljVHlwZT0iVEozNyI+CiAgICAgICAgPFByZXNldEhlYWRlcj4KICAgICAgICAgICAgPFBsdWdpbk5hbWU+SjM3PC9QbHVnaW5OYW1lPgogICAgICAgICAgICA8UGx1Z2luU3ViQ29tcD5UMzdTPC9QbHVnaW5TdWJDb21wPgogICAgICAgICAgICA8UGx1Z2luVmVyc2lvbj4xMi4wLjA8L1BsdWdpblZlcnNpb24+CiAgICAgICAgICAgIDxBY3RpdmVTZXR1cD5TRVRVUF9BPC9BY3RpdmVTZXR1cD4KICAgICAgICAgICAgPFJlYWRPbmx5PnRydWU8L1JlYWRPbmx5PgogICAgICAgIDwvUHJlc2V0SGVhZGVyPgogICAgICAgIDxQcmVzZXREYXRhIFNldHVwPSJTRVRVUF9BIj4KICAgICAgICAgICAgPFBhcmFtZXRlcnMgVHlwZT0iUmVhbFdvcmxkIj4qICogKiAqIDAgMSAwIDEyNC43OTk5OTk5OTk5OTk5OTcxNiA3IDAKMCAxIDAgMCAxIDAgMS42OTk5OTk5OTk5OTk5OTk5NTU2IDM4LjUgNi41CjEgMCAtMi4xMDAwMDAwMDAwMDAwMDAwODg4IDY4LjUgOS4xOTk5OTk5OTk5OTk5OTkyODk1IDEgMCAxLjE5OTk5OTk5OTk5OTk5OTk1NTYgMTA5LjQwMDAwMDAwMDAwMDAwNTY4CjEyLjA5OTk5OTk5OTk5OTk5OTY0NSAxIDAgLTAuODAwMDAwMDAwMDAwMDAwMDQ0NDEgMTUwLjUgMTIuMzAwMDAwMDAwMDAwMDAwNzExIDEgMCAwLjUKMTg1IDE2LjMwMDAwMDAwMDAwMDAwMDcxMSAxIDEgMCAxMjAwIDcgMSAwCjQuMDk5OTk5OTk5OTk5OTk5NjQ0NyAyNjE2LjQwMDAwMDAwMDAwMDA5MDkgMi43MDAwMDAwMDAwMDAwMDAxNzc2IDAgMSAwIDc1IDAuOTAwMDAwMDAwMDAwMDAwMDIyMiAxCjMgMCAyNTA3OC4wOTk5OTk5OTk5OTg1NDUgMSAxIDcgLTEwIDYwMzQuODAwMDAwMDAwMDAwMTgxOSAwLjUKMSAyIDAgMTE5OTYuMjk5OTk5OTk5OTk5MjcyIDcgLTcuNTk5OTk5OTk5OTk5OTk5NjQ0NyAzIDEwIDAKMCAxIDIgLTEyIDUxMDAgMS4xMDAwMDAwMDAwMDAwMDAwODg4IDEgMyA2CjI3MTAwIDkgMSAwIC03IDkwNiAxLjY5OTk5OTk5OTk5OTk5OTk1NTYgMSAxCjggMTc3IDEgLTYzLjUgLTE0MCAxIDQgMCA2MC4zOTk5OTk5OTk5OTk5OTg1NzkKMC45MDAwMDAwMDAwMDAwMDAwMjIyIDEgMyAwIDEzMC41OTk5OTk5OTk5OTk5OTQzMiAxLjE5OTk5OTk5OTk5OTk5OTk1NTYgNTAgMC42OTk5OTk5OTk5OTk5OTk5NTU1OSAtODMKKiAxICogMSAqIDEgKiAwIDAKMCAwIDEgMyAwIDI1MDc4LjA5OTk5OTk5OTk5ODU0NSAxIDAgMQowIDc1IDQuNSAxIDcgNyA2MDM0LjgwMDAwMDAwMDAwMDE4MTkgMC41IDEKMCAtMyAyNjE2LjQwMDAwMDAwMDAwMDA5MDkgMi43MDAwMDAwMDAwMDAwMDAxNzc2IDAgMSAqIDEgMjEuNQoxIDE5LjA1MDAwMDAwMDAwMDAwMDcxMSAtMTAwIC0xIC01MyAyLjE4MDAwMDAwMDAwMDAwMDE1OTkgMCAtNDAgMAowIDAgMSAtOTAgMTAgMSAwLjgwMDAwMDAwMDAwMDAwMDA0NDQxIDEgMS4xOTk5OTk5OTk5OTk5OTk5NTU2CjEgMTAgMiAxIDAgMCAxIDAgMAowLjcwMDAwMDAwMDAwMDAwMDA2NjYxIDAgMTYgMjEzNTcgMSAxIDE4ICogKgoxICogKiAqICogLTI0IDAgMCAxOS4wNTAwMDAwMDAwMDAwMDA3MTEKMCAtMSAwIDAgMi4xODAwMDAwMDAwMDAwMDAxNTk5IC01MyA0MCA0MCAtMi4zODM3MjgxNTQzODQxNzMwNzAyCi0yLjM4MzcyODE1NDM4NDE3MzA3MDIgMCAzMzQgMzM0IDEgKiAqICogKgoqIC0xNDAgNTEgMCAxIDAgMCA8L1BhcmFtZXRlcnM+CiAgICAgICAgPC9QcmVzZXREYXRhPgogICAgICAgIDxQcmVzZXREYXRhIFNldHVwPSJTRVRVUF9CIj4KICAgICAgICAgICAgPFBhcmFtZXRlcnMgVHlwZT0iUmVhbFdvcmxkIj4qICogKiAqIDAgMSAwIDEyNC43OTk5OTk5OTk5OTk5OTcxNiA3IDAKMCAxIDAgMCAwIDEgMCAxMjQuNzk5OTk5OTk5OTk5OTk3MTYgNwowIDAgMCAxMjQuNzk5OTk5OTk5OTk5OTk3MTYgNyAwIDAgMCAyMDA2CjcgMCAyIDAgODAwNS44MDAwMDAwMDAwMDAxODE5IDcgMCAyIDAKODAwNS44MDAwMDAwMDAwMDAxODE5IDcgMCAyIDAKODAwNS44MDAwMDAwMDAwMDAxODE5IDcgMCAyCjAgODAwNS44MDAwMDAwMDAwMDAxODE5IDcgMCAyIDAgODAwNS44MDAwMDAwMDAwMDAxODE5IDcgMAoyIDAgODAwNS44MDAwMDAwMDAwMDAxODE5IDcgMCAyIDAgODAwNS44MDAwMDAwMDAwMDAxODE5IDcKMSAyIDAgMTE5OTYuMjk5OTk5OTk5OTk5MjcyIDcgMCAwIDEgMAowIDAgMSAwIDEyNC43OTk5OTk5OTk5OTk5OTcxNiA3IDAgMCAwCjEyNC43OTk5OTk5OTk5OTk5OTcxNiA3IDAgMCAwIDEyNC43OTk5OTk5OTk5OTk5OTcxNiA3IDAgMAowIDEyNC43OTk5OTk5OTk5OTk5OTcxNiA3IC0xNDAgLTE0MCAwIDEgMCAxMjQuNzk5OTk5OTk5OTk5OTk3MTYKNyAwIDAgMCAxMjQuNzk5OTk5OTk5OTk5OTk3MTYgNyA2MCAwLjUgLTE0MAoqIDAgKiAwICogMCAqIDAgMAowIDAgMCAxIDAgMTI0Ljc5OTk5OTk5OTk5OTk5NzE2IDcgMCAxCjAgMTI0Ljc5OTk5OTk5OTk5OTk5NzE2IDcgMCAxIDAgMTI0Ljc5OTk5OTk5OTk5OTk5NzE2IDcgMAoxIDAgMTI0Ljc5OTk5OTk5OTk5OTk5NzE2IDcgMCAwICogMCAyMC4wMTAwMDAwMDAwMDAwMDE1NjMKMC43MDAwMDAwMDAwMDAwMDAwNjY2MSAwLjAxMDAwMDAwMDAwMDAwMDAwMDIwOCAtMTAwIC0xMjAgLTEwMCAyIDAgLTM5Ljk2OTk5OTk5OTk5OTk5ODg2MyAwCjAgMCAwIC0xNDAgNTAwMSAxIDAuNzAwMDAwMDAwMDAwMDAwMDY2NjEgMSAwLjcwMDAwMDAwMDAwMDAwMDA2NjYxCjAgMTAgMiAxIDAgMCAxIDAgLTkKOSAxIDE2IDIxMzU3IDAgMCAxOCAqICoKMSAqICogKiAqIC0yNCAwIDAgMAowIC0xMjAgMCAwIDUwIC0xMDAgMCAwIC00MAotNDAgMCAxODQgMTg0IDEgKiAqICogKgoqIC0xNDAgNTEgMCAxIDAgMCA8L1BhcmFtZXRlcnM+CiAgICAgICAgPC9QcmVzZXREYXRhPgogICAgPC9QcmVzZXQ+CjwvUHJlc2V0Q2h1bmtYTUxUcmVlPgoAAAAATxDkAAAAAAAAAAAAAAAbAAAAAD+AAAAAAAABAAAAAAAAAAI/gAAAAAAAA0AAAAAAAAAEP4AAAAAAAAUAAAAAAAAABkP6AAAAAAAHQ/oAAAAAAAhD+gAAAAAACUP6AAAAAAAKQ/qOOgAAAAsAAAAAAAAADEQCI44AAAANAAAAAAAAAA5EegAAAAAADz+AAAAAAAAQAAAAAAAAABFDyMmTAAAAEgAAAAAAAAATAAAAAAAAABREPMAAAAAAFQAAAAAAAAAWQya+vgAAABcAAAAAAAAAGEK3F3AAAAAZAAAAAAAAABo/gAAAAAgAGQAhACYAMwBAAEUATQBYAF0AYgBrAHAAcgB0AHcAeQCIAIsAnQCiAKcAqQxCAAAAAAAAAgEAAAAAAAAAGAAAAAAAAAAAAAAAAAAADSk=",
+            options: .ignoreUnknownCharacters
+        )
+    )
+
+    private static let defaultMasterConfig = FXSlotConfiguration(
+        builtInEffectRawValue: AuxEffectType.reverb.rawValue,
+        pluginName: "L1+ Ultramaximizer (s)",
+        componentDescription: AudioComponentDescriptorData(
+            componentType: 1635083896,
+            componentSubType: 1279872305,
+            componentManufacturer: 1802721110
+        ),
+        fullStateData: Data(
+            base64Encoded: "YnBsaXN0MDDYAQIDBAUGBwgJCgsMDRUWF1xtYW51ZmFjdHVyZXJUdHlwZVRuYW1lV3N1YnR5cGVcZWxlbWVudC1uYW1lV3ZlcnNpb25UZGF0YVpXYXZlc19YUHN0EmtzV1YSYXVmeFhVbnRpdGxlZBJMSU0x0g4PEBNRMVEy0RESUTBeTWFpbiBJbnB1dCBCdXPRERRfEA9NYWluIE91dHB1dCBCdXMQAE8QXAAAAAAAAAAAAAAACgAAAABDyAAAAAAAAUR6AAAAAAACRHoAAAAAAANEegAAAAAABERgwAAAAAAFAAAAAAAAAAY/gAAAAAAABz+AAAAAAAAIAAAAAAAAAAkAAAAATxECyAAAAsgAAAAEAAAAAUxJTTFzZXRBAAACqFhQc3Q8UHJlc2V0Q2h1bmtYTUxUcmVlIHZlcnNpb249IjIiPgogICAgPFByZXNldCBOYW1lPSIiIEdlbmVyaWNUeXBlPSJMMSAgIj4KICAgICAgICA8UHJlc2V0SGVhZGVyPgogICAgICAgICAgICA8UGx1Z2luTmFtZT5MMTwvUGx1Z2luTmFtZT4KICAgICAgICAgICAgPFBsdWdpblN1YkNvbXA+TElNMTwvUGx1Z2luU3ViQ29tcD4KICAgICAgICAgICAgPFBsdWdpblZlcnNpb24+MTIuMC4wPC9QbHVnaW5WZXJzaW9uPgogICAgICAgICAgICA8QWN0aXZlU2V0dXA+U0VUVVBfQTwvQWN0aXZlU2V0dXA+CiAgICAgICAgICAgIDxSZWFkT25seT50cnVlPC9SZWFkT25seT4KICAgICAgICA8L1ByZXNldEhlYWRlcj4KICAgICAgICA8UHJlc2V0RGF0YSBTZXR1cD0iU0VUVVBfQSI+CiAgICAgICAgICAgIDxQYXJhbWV0ZXJzIFR5cGU9IlJlYWxXb3JsZCI+MSAtMyAwICogKiAqICogKiAwIDAKMCAxIDEgMCAwICogMjUwIDwvUGFyYW1ldGVycz4KICAgICAgICA8L1ByZXNldERhdGE+CiAgICAgICAgPFByZXNldERhdGEgU2V0dXA9IlNFVFVQX0IiPgogICAgICAgICAgICA8UGFyYW1ldGVycyBUeXBlPSJSZWFsV29ybGQiPjEgMCAwICogKiAqICogKiAwIDAKMCAxIDEgMCAwICogMjUwIDwvUGFyYW1ldGVycz4KICAgICAgICA8L1ByZXNldERhdGE+CiAgICA8L1ByZXNldD4KPC9QcmVzZXRDaHVua1hNTFRyZWU+CgAAAAAACAAZACYAKwAwADgARQBNAFIAXQBiAGcAcAB1AHoAfAB+AIEAgwCSAJUApwCpAQgAAAAAAAACAQAAAAAAAAAYAAAAAAAAAAAAAAAAAAAD1A==",
+            options: .ignoreUnknownCharacters
+        )
+    )
 
     init() {
-        setupChannels()
-        observeChannelStates()
-        setupAudioEngineRouting()
-        startEngine()
-        scanAndLoadInitialStemPack()
-        setupMIDI()
+        self.masterLeftMeter = masterLeftMeterAccumulator.model
+        self.masterRightMeter = masterRightMeterAccumulator.model
+
+        latencyCriticalActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled],
+            reason: "Live multi-track stem audio playback and real-time AU FX processing"
+        )
+
+        _ = PerfLogger.shared
+        coreAudioMonitor.start()
+        mainThreadWatchdog.start()
+
+        PerfLogger.shared.withContext("startup") {
+            setupChannels()
+            observeChannelStates()
+            initializeDefaultEffectPresets()
+            setupAudioEngineRouting()
+            observeAudioEngineConfigurationChanges()
+            startEngine()
+            scanAndLoadInitialStemPack()
+            refreshAux2ParameterBindings()
+            loadDefaultStartupPlugins()
+            setupMIDI()
+            setupMeterTimer()
+        }
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    func shutdown() {
+        if let activity = latencyCriticalActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            latencyCriticalActivity = nil
+        }
+        mainThreadWatchdog.stop()
+        coreAudioMonitor.stop()
+        meterTimer?.invalidate()
+        meterTimer = nil
+
+        removeMasterMeterTap()
+        for channel in channels {
+            channel.removeMeterTap()
+        }
+
+        clearAux2ParameterObserver()
+        pluginWindowManager.closeAll()
+
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configChangeObserver = nil
+        }
+
+        if engine.isRunning {
+            engine.stop()
+        }
+
+        for src in connectedMIDISources {
+            if midiInputPort != 0 {
+                MIDIPortDisconnectSource(midiInputPort, src)
+            }
+        }
+        connectedMIDISources.removeAll()
+
+        if midiInputPort != 0 {
+            MIDIPortDispose(midiInputPort)
+            midiInputPort = 0
+        }
+
+        let oldOutputPort = midiOutputPort
+        midiOutputPort = 0
+        midiDestination = 0
+        midiOutputQueue.sync {}
+
+        if oldOutputPort != 0 {
+            MIDIPortDispose(oldOutputPort)
+        }
+
+        if midiClient != 0 {
+            MIDIClientDispose(midiClient)
+            midiClient = 0
+        }
+    }
+
+    private func initializeDefaultEffectPresets() {
+        aux1FXNode = makeAuxEffectNode(for: aux1EffectType, aux: 1)
+        aux2FXNode = makeAuxEffectNode(for: aux2EffectType, aux: 2)
+    }
+
+    private func loadDefaultStartupPlugins() {
+        let insertChannelCount = channels.count
+        let chReqIDs = (0..<insertChannelCount).map { _ in UUID() }
+        for i in 0..<insertChannelCount {
+            channels[i].insertLoadRequestID = chReqIDs[i]
+        }
+
+        let masterReqID = UUID()
+        let aux1ReqID = UUID()
+        let aux2ReqID = UUID()
+        masterPluginLoadRequestID = masterReqID
+        aux1PluginLoadRequestID = aux1ReqID
+        aux2PluginLoadRequestID = aux2ReqID
+
+        let startupPackGen = packLoadGeneration
+        let defaultInsertConfig = Self.defaultPadConfig
+        let masterConfig = Self.defaultMasterConfig
+        let aux1Config = Self.defaultAux1Config
+        let aux2Config = Self.defaultAux2Config
+
+        let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var insertCandidates = [InstantiatedPluginCandidate?](repeating: nil, count: insertChannelCount)
+        var masterCandidate: InstantiatedPluginCandidate?
+        var aux1Candidate: InstantiatedPluginCandidate?
+        var aux2Candidate: InstantiatedPluginCandidate?
+
+        for i in 0..<insertChannelCount {
+            beginPluginLoadIfNeeded(
+                config: defaultInsertConfig,
+                currentCustomNode: channels[i].insertFXNode,
+                engineSampleRate: engineSampleRate,
+                group: group
+            ) { candidate in
+                lock.lock()
+                insertCandidates[i] = candidate
+                lock.unlock()
+            }
+        }
+
+        beginPluginLoadIfNeeded(
+            config: masterConfig,
+            currentCustomNode: masterFXNode,
+            engineSampleRate: engineSampleRate,
+            group: group
+        ) { candidate in
+            lock.lock()
+            masterCandidate = candidate
+            lock.unlock()
+        }
+
+        beginPluginLoadIfNeeded(
+            config: aux1Config,
+            currentCustomNode: aux1CustomFXNode,
+            engineSampleRate: engineSampleRate,
+            group: group
+        ) { candidate in
+            lock.lock()
+            aux1Candidate = candidate
+            lock.unlock()
+        }
+
+        beginPluginLoadIfNeeded(
+            config: aux2Config,
+            currentCustomNode: aux2CustomFXNode,
+            engineSampleRate: engineSampleRate,
+            group: group
+        ) { candidate in
+            lock.lock()
+            aux2Candidate = candidate
+            lock.unlock()
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self = self,
+                  self.packLoadGeneration == startupPackGen else {
+                return
+            }
+
+            var resolvedInserts: [(index: Int, unit: AVAudioUnit, name: String, inFmt: AVAudioFormat, outFmt: AVAudioFormat, stateData: Data?)] = []
+
+            for i in 0..<insertChannelCount {
+                let canApply = self.channels[i].insertLoadRequestID == chReqIDs[i] &&
+                    self.channels[i].insertFXNode == nil
+                guard canApply, let candidate = insertCandidates[i] else { continue }
+
+                if let audioUnit = candidate.audioUnit,
+                   let inFmt = candidate.inputFormat,
+                   let outFmt = candidate.outputFormat {
+                    resolvedInserts.append((
+                        index: i,
+                        unit: audioUnit,
+                        name: candidate.pluginName,
+                        inFmt: inFmt,
+                        outFmt: outFmt,
+                        stateData: defaultInsertConfig.fullStateData
+                    ))
+                } else if let err = candidate.errorMessage {
+                    print("[STARTUP FX] CH\(i + 1) INSERT skip: \(err)")
+                }
+            }
+
+            let masterCanApply =
+                self.masterPluginLoadRequestID == masterReqID &&
+                self.masterFXNode == nil
+            let aux1CanApply =
+                self.aux1PluginLoadRequestID == aux1ReqID &&
+                self.aux1CustomFXNode == nil
+            let aux2CanApply =
+                self.aux2PluginLoadRequestID == aux2ReqID &&
+                self.aux2CustomFXNode == nil
+
+            var resolvedMaster: (AVAudioUnit, String, AVAudioFormat, AVAudioFormat, Data?)?
+            if masterCanApply,
+               let candidate = masterCandidate,
+               let audioUnit = candidate.audioUnit,
+               let inFmt = candidate.inputFormat,
+               let outFmt = candidate.outputFormat {
+                resolvedMaster = (
+                    audioUnit,
+                    candidate.pluginName,
+                    inFmt,
+                    outFmt,
+                    masterConfig.fullStateData
+                )
+            } else if masterCanApply, let err = masterCandidate?.errorMessage {
+                print("[STARTUP FX] MASTER skip: \(err)")
+            }
+
+            var resolvedAux1: (AVAudioUnit, String, AVAudioFormat, AVAudioFormat, Data?)?
+            if aux1CanApply,
+               let candidate = aux1Candidate,
+               let audioUnit = candidate.audioUnit,
+               let inFmt = candidate.inputFormat,
+               let outFmt = candidate.outputFormat {
+                resolvedAux1 = (
+                    audioUnit,
+                    candidate.pluginName,
+                    inFmt,
+                    outFmt,
+                    aux1Config.fullStateData
+                )
+            } else if aux1CanApply, let err = aux1Candidate?.errorMessage {
+                print("[STARTUP FX] AUX1 skip: \(err)")
+            }
+
+            var resolvedAux2: (AVAudioUnit, String, AVAudioFormat, AVAudioFormat, Data?)?
+            if aux2CanApply,
+               let candidate = aux2Candidate,
+               let audioUnit = candidate.audioUnit,
+               let inFmt = candidate.inputFormat,
+               let outFmt = candidate.outputFormat {
+                resolvedAux2 = (
+                    audioUnit,
+                    candidate.pluginName,
+                    inFmt,
+                    outFmt,
+                    aux2Config.fullStateData
+                )
+            } else if aux2CanApply, let err = aux2Candidate?.errorMessage {
+                print("[STARTUP FX] AUX2 skip: \(err)")
+            }
+
+            guard !resolvedInserts.isEmpty ||
+                    resolvedMaster != nil ||
+                    resolvedAux1 != nil ||
+                    resolvedAux2 != nil else {
+                return
+            }
+
+            for item in resolvedInserts {
+                self.pluginWindowManager.closeWindow(for: .channelInsert(item.index))
+            }
+            if resolvedMaster != nil {
+                self.pluginWindowManager.closeWindow(for: .master)
+            }
+            if resolvedAux1 != nil {
+                self.pluginWindowManager.closeWindow(for: .aux1)
+            }
+            if resolvedAux2 != nil {
+                self.pluginWindowManager.closeWindow(for: .aux2)
+            }
+
+            let resumePlayback = self.isPlaying
+            self.performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+                for item in resolvedInserts {
+                    let ch = self.channels[item.index]
+                    ch.insertFXNode = item.unit
+                    ch.insertInputFormat = item.inFmt
+                    ch.insertOutputFormat = item.outFmt
+                    ch.insertPluginName = item.name
+                    ch.insertPluginError = nil
+                    self.applyFullState(item.stateData, to: item.unit)
+                    self.applyMetaFlangerCustomDefaults(to: item.unit)
+                    ch.applyInsertBypassState()
+                    print("[STARTUP FX] CH\(item.index + 1) INSERT default caricato: \(item.name)")
+                }
+
+                if let rM = resolvedMaster {
+                    self.masterFXNode = rM.0
+                    self.masterFXInputFormat = rM.2
+                    self.masterFXOutputFormat = rM.3
+                    self.masterPluginName = rM.1
+                    self.masterPluginError = nil
+                    self.applyFullState(rM.4, to: rM.0)
+                    if let defaultDesc = Self.defaultMasterConfig.componentDescription,
+                       self.descriptorMatches(rM.0, defaultDesc) {
+                        self.applyL1UltramaximizerCustomDefaults(to: rM.0)
+                    }
+                    print("[STARTUP FX] MASTER default caricato: \(rM.1)")
+                }
+
+                if let r1 = resolvedAux1 {
+                    self.aux1CustomFXNode = r1.0
+                    self.aux1CustomInputFormat = r1.2
+                    self.aux1CustomOutputFormat = r1.3
+                    self.aux1PluginName = r1.1
+                    self.aux1PluginError = nil
+                    self.applyFullState(r1.4, to: r1.0)
+                    print("[STARTUP FX] AUX1 default caricato: \(r1.1)")
+                }
+
+                if let r2 = resolvedAux2 {
+                    self.aux2CustomFXNode = r2.0
+                    self.aux2CustomInputFormat = r2.2
+                    self.aux2CustomOutputFormat = r2.3
+                    self.aux2PluginName = r2.1
+                    self.aux2PluginError = nil
+                    self.applyFullState(r2.4, to: r2.0)
+                    self.applyJ37CustomDefaults(to: r2.0)
+                    print("[STARTUP FX] AUX2 default caricato: \(r2.1)")
+                }
+            }
+
+            if resolvedAux2 != nil {
+                self.refreshAux2ParameterBindings()
+                self.applyDefaultDelayTempoToAux2()
+            }
+        }
+    }
+
+    private func installMasterMeterTap() {
+        guard !isMasterMeterTapInstalled, masterPostFXMixer.engine != nil else { return }
+        let leftAcc = masterLeftMeterAccumulator
+        let rightAcc = masterRightMeterAccumulator
+        let glitchTracker = masterTapGlitchTracker
+        glitchTracker.resetTiming()
+
+        masterPostFXMixer.installTap(
+            onBus: 0,
+            bufferSize: 1024,
+            format: nil
+        ) { buffer, when in
+            let frameCount = Int(buffer.frameLength)
+            guard frameCount > 0,
+                  let channelData = buffer.floatChannelData else {
+                return
+            }
+
+            let channelCount = Int(buffer.format.channelCount)
+            var overallPeak: Float = 0.0
+            if channelCount >= 1 {
+                var leftPeak: Float = 0.0
+                vDSP_maxmgv(channelData[0], 1, &leftPeak, vDSP_Length(frameCount))
+                leftAcc.recordAudioThreadPeak(leftPeak)
+                overallPeak = leftPeak
+
+                if channelCount >= 2 {
+                    var rightPeak: Float = 0.0
+                    vDSP_maxmgv(channelData[1], 1, &rightPeak, vDSP_Length(frameCount))
+                    rightAcc.recordAudioThreadPeak(rightPeak)
+                    if !rightPeak.isFinite || rightPeak > overallPeak {
+                        overallPeak = rightPeak
+                    }
+                } else {
+                    rightAcc.recordAudioThreadPeak(leftPeak)
+                }
+            }
+
+            glitchTracker.recordTapObservation(
+                peakLinear: overallPeak,
+                frameCount: frameCount,
+                sampleRate: buffer.format.sampleRate,
+                when: when
+            )
+        }
+
+        isMasterMeterTapInstalled = true
+    }
+
+    private func removeMasterMeterTap() {
+        guard isMasterMeterTapInstalled else { return }
+        masterPostFXMixer.removeTap(onBus: 0)
+        isMasterMeterTapInstalled = false
+        masterLeftMeterAccumulator.resetPending()
+        masterRightMeterAccumulator.resetPending()
+        masterTapGlitchTracker.resetTiming()
+    }
+
+    private func setupMeterTimer() {
+        meterTimer?.invalidate()
+        lastMeterTimerTicks = 0
+        uiTimerTickCounter = 0
+        let timer = Timer(
+            timeInterval: 1.0 / 30.0,
+            repeats: true
+        ) { [weak self] _ in
+            guard let self = self else { return }
+
+            for channel in self.channels {
+                channel.flushPendingUIPublishIfNeeded()
+            }
+
+            self.uiTimerTickCounter &+= 1
+            guard (self.uiTimerTickCounter & 1) == 0 else {
+                return
+            }
+
+            let tickStart = HostTimeClock.nowTicks()
+            if self.lastMeterTimerTicks != 0 {
+                let dtMs = HostTimeClock.milliseconds(from: self.lastMeterTimerTicks, to: tickStart)
+                if dtMs >= 250.0 {
+                    PerfLogger.shared.log(String(
+                        format: "[LAG TIMER] meterTimer ritardo=%.1f ms (atteso ~66.7ms, contesto: %@)",
+                        dtMs,
+                        PerfLogger.shared.currentContext
+                    ))
+                }
+            }
+            self.lastMeterTimerTicks = tickStart
+
+            guard self.engine.isRunning,
+                  !self.isReconfiguringAudioGraph else {
+                return
+            }
+
+            let now = CFAbsoluteTimeGetCurrent()
+            for channel in self.channels {
+                channel.updateMeterSnapshot(now: now)
+            }
+            self.masterLeftMeterAccumulator.updateSnapshot(now: now)
+            self.masterRightMeterAccumulator.updateSnapshot(now: now)
+
+            self.masterTapGlitchTracker.flushAndLogIfNeeded(nowTicks: tickStart)
+            self.ch7Feedback.flushDiagnosticsIfNeeded(nowTicks: tickStart)
+
+            let execMs = HostTimeClock.milliseconds(from: tickStart)
+            if execMs >= 25.0 {
+                PerfLogger.shared.log(String(
+                    format: "[LAG TIMER] meterTimer exec=%.1f ms",
+                    execMs
+                ))
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        meterTimer = timer
+    }
+
+    private func observeAudioEngineConfigurationChanges() {
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self,
+                  !self.isReconfiguringAudioGraph else {
+                return
+            }
+
+            print("[AUDIO ENGINE] Rilevato cambio configurazione audio/dispositivo.")
+
+            self.performAudioGraphUpdate(resumeIfPlaying: self.isPlaying) {
+                // Ricostruzione pura per adattarsi al nuovo dispositivo/sample rate.
+            }
+        }
     }
 
     // MARK: - Canali e Routing Audio
@@ -390,34 +1710,21 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
-    private func updateReturnFader(_ channel: AudioChannelStrip) {
-        let filterClosed =
-            channel.filterValue <= 0.5 ||
-            channel.filterValue >= 99.5
-
-        let volume = filterClosed ? 0.0 : channel.faderVolume
-
-        switch channel.index {
-        case 6:
-            aux1ReturnFaderMixer.outputVolume = volume
-
-        case 7:
-            aux2ReturnFaderMixer.outputVolume = volume
-
-        default:
-            break
-        }
-    }
-
     private func connectChannelGraph(_ channel: AudioChannelStrip) {
-        let nodes: [AVAudioNode] = [
+        var nodes: [AVAudioNode] = [
             channel.player,
             channel.eqNode,
-            channel.sendVolumeNode,
+            channel.muteGateMixer,
+            channel.faderMixerNode,
             channel.aux1SendNode,
-            channel.aux2SendNode,
-            channel.muteGateMixer
+            channel.aux2SendNode
         ]
+
+        if let insertNode = channel.insertFXNode {
+            nodes.append(channel.insertInputAdapter)
+            nodes.append(insertNode)
+            nodes.append(channel.insertOutputAdapter)
+        }
 
         for node in nodes where node.engine !== engine {
             engine.attach(node)
@@ -432,108 +1739,90 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
-        // EQ -> Fader Return -> Mute Gate per CH7 e CH8.
-        if channel.index == 6 {
-            engine.connect(
-                channel.eqNode,
-                to: aux1ReturnFaderMixer,
-                format: stereoFormat
-            )
+        // EQ -> Mute Gate (per tutti gli 8 canali; CH7/CH8 ricevono il ritorno AUX su eqNode).
+        engine.connect(
+            channel.eqNode,
+            to: channel.muteGateMixer,
+            format: stereoFormat
+        )
+
+        // Routing seriale Insert FX (post-mute, pre-fader e pre-AUX):
+        // Mute Gate -> (insertInputAdapter -> insertFXNode -> insertOutputAdapter ->) Fader Mixer
+        if let insertNode = channel.insertFXNode {
+            let inFmt = channel.insertInputFormat
+                ?? validatedPluginFormat(insertNode.inputFormat(forBus: 0))
+            let outFmt = channel.insertOutputFormat
+                ?? validatedPluginFormat(insertNode.outputFormat(forBus: 0))
 
             engine.connect(
-                aux1ReturnFaderMixer,
-                to: channel.muteGateMixer,
+                channel.muteGateMixer,
+                to: channel.insertInputAdapter,
                 format: stereoFormat
             )
-
-            updateReturnFader(channel)
-
-        } else if channel.index == 7 {
             engine.connect(
-                channel.eqNode,
-                to: aux2ReturnFaderMixer,
-                format: stereoFormat
+                channel.insertInputAdapter,
+                to: insertNode,
+                format: inFmt
             )
-
             engine.connect(
-                aux2ReturnFaderMixer,
-                to: channel.muteGateMixer,
+                insertNode,
+                to: channel.insertOutputAdapter,
+                format: outFmt
+            )
+            engine.connect(
+                channel.insertOutputAdapter,
+                to: channel.faderMixerNode,
                 format: stereoFormat
             )
-
-            updateReturnFader(channel)
-
         } else {
             engine.connect(
-                channel.eqNode,
-                to: channel.muteGateMixer,
+                channel.muteGateMixer,
+                to: channel.faderMixerNode,
                 format: stereoFormat
             )
         }
 
-        // Mute Gate -> Main + PAD FX + AUX.
-        let mainMixerBus = engine.mainMixerNode.nextAvailableInputBus
-
-        var destinations = [
+        // Fader Volume -> Main + AUX1/AUX2 (dopo Insert FX e dopo il mute).
+        let mainMixerBus = AVAudioNodeBus(channel.index)
+        var faderDestinations = [
             AVAudioConnectionPoint(
                 node: engine.mainMixerNode,
                 bus: mainMixerBus
-            ),
-            AVAudioConnectionPoint(
-                node: channel.sendVolumeNode,
-                bus: 0
             )
         ]
 
         if channel.index < 6 {
-            destinations.append(
+            faderDestinations.append(
                 AVAudioConnectionPoint(
                     node: channel.aux1SendNode,
                     bus: 0
                 )
             )
 
-            destinations.append(
+            faderDestinations.append(
                 AVAudioConnectionPoint(
                     node: channel.aux2SendNode,
                     bus: 0
                 )
             )
-
         } else if channel.index == 6 {
             // CH7: mandata AUX2.
-            destinations.append(
+            faderDestinations.append(
                 AVAudioConnectionPoint(
                     node: channel.aux2SendNode,
-                    bus: 0
-                )
-            )
-
-        } else if channel.index == 7 {
-            // CH8: mandata AUX1.
-            destinations.append(
-                AVAudioConnectionPoint(
-                    node: channel.aux1SendNode,
                     bus: 0
                 )
             )
         }
 
         engine.connect(
-            channel.muteGateMixer,
-            to: destinations,
+            channel.faderMixerNode,
+            to: faderDestinations,
             fromBus: 0,
             format: stereoFormat
         )
 
-        // PAD FX: disponibile su tutti i canali.
-        engine.connect(
-            channel.sendVolumeNode,
-            to: masterFXMixer,
-            format: stereoFormat
-        )
-
-        // AUX dei canali 1–6.
+        // AUX dei canali 1–6 e feedback CH7 -> AUX2.
         if channel.index < 6 {
             engine.connect(
                 channel.aux1SendNode,
@@ -560,52 +1849,45 @@ class LiveStemBackend: ObservableObject {
                 to: aux2FXMixer,
                 format: stereoFormat
             )
-
-        } else if channel.index == 7 {
-            // CH8 -> sink -> source -> AUX1.
-            engine.connect(
-                channel.aux1SendNode,
-                to: ch8Feedback.sinkNode,
-                format: stereoFormat
-            )
-
-            engine.connect(
-                ch8Feedback.sourceNode,
-                to: aux1FXMixer,
-                format: stereoFormat
-            )
         }
 
-        // Ripristino livelli mandate.
-        channel.sendVolumeNode.outputVolume =
-            channel.isInsertActive ? 1.0 : 0.0
+        // Ripristino livelli e bypass stato Insert FX.
+        channel.syncAudioNodeVolumes()
+    }
 
-        channel.aux1SendNode.outputVolume = Float(
-            min(100.0, max(0.0, channel.aux1Value)) / 100.0
-        )
+    private func validatedPluginFormat(_ candidate: AVAudioFormat) -> AVAudioFormat {
+        if candidate.sampleRate > 0 &&
+            candidate.channelCount >= 1 &&
+            candidate.channelCount <= 2 {
+            return candidate
+        }
 
-        channel.aux2SendNode.outputVolume = Float(
-            min(100.0, max(0.0, channel.aux2Value)) / 100.0
-        )
+        return stereoFormat
     }
 
     private func rebuildFullAudioGraph() {
-        // 1. Ferma l'engine.
+        isReconfiguringAudioGraph = true
+        defer { isReconfiguringAudioGraph = false }
+
+        // 1. Ferma l'engine e rimuove i tap di metering prima della riconfigurazione.
         if engine.isRunning {
             engine.stop()
         }
 
         isEngineRunning = false
 
-        // 2. Ferma i player.
+        removeMasterMeterTap()
         for channel in channels {
+            channel.removeMeterTap()
+            channel.invalidateScheduleToken()
             channel.player.stop()
         }
 
-        // 3. Attacca i nodi FX e gli adattatori di formato.
+        // 2. Attacca i nodi FX, Master Post-FX e gli adattatori di formato.
         var fxNodes: [AVAudioNode] = [
-            masterFXMixer,
-            masterFXNode,
+            masterPostFXMixer,
+            masterPluginInputAdapter,
+            masterPluginOutputAdapter,
 
             aux1FXMixer,
             aux1FXNode,
@@ -617,14 +1899,13 @@ class LiveStemBackend: ObservableObject {
             aux2PluginInputAdapter,
             aux2PluginOutputAdapter,
 
-            aux1ReturnFaderMixer,
-            aux2ReturnFaderMixer,
-
             ch7Feedback.sinkNode,
-            ch7Feedback.sourceNode,
-            ch8Feedback.sinkNode,
-            ch8Feedback.sourceNode
+            ch7Feedback.sourceNode
         ]
+
+        if let masterNode = masterFXNode {
+            fxNodes.append(masterNode)
+        }
 
         if let customPlugin = aux1CustomFXNode {
             fxNodes.append(customPlugin)
@@ -638,34 +1919,54 @@ class LiveStemBackend: ObservableObject {
             engine.attach(node)
         }
 
-        // Gli adattatori non devono modificare il livello del segnale.
+        // Gli adattatori e il post-mixer non devono alterare il livello.
+        masterPostFXMixer.outputVolume = 1.0
+        masterPluginInputAdapter.outputVolume = 1.0
+        masterPluginOutputAdapter.outputVolume = 1.0
         aux1PluginInputAdapter.outputVolume = 1.0
         aux1PluginOutputAdapter.outputVolume = 1.0
         aux2PluginInputAdapter.outputVolume = 1.0
         aux2PluginOutputAdapter.outputVolume = 1.0
 
-        // 4. Attacca i nodi dei canali.
+        // 3. Attacca i nodi dei canali.
         for channel in channels {
-            let nodes: [AVAudioNode] = [
+            var nodes: [AVAudioNode] = [
                 channel.player,
                 channel.eqNode,
                 channel.muteGateMixer,
-                channel.sendVolumeNode,
+                channel.faderMixerNode,
                 channel.aux1SendNode,
                 channel.aux2SendNode
             ]
+
+            if let insertNode = channel.insertFXNode {
+                nodes.append(channel.insertInputAdapter)
+                nodes.append(insertNode)
+                nodes.append(channel.insertOutputAdapter)
+            }
 
             for node in nodes where node.engine !== engine {
                 engine.attach(node)
             }
         }
 
-        // 5. Disconnette le uscite precedenti.
+        // 4. Disconnette le uscite precedenti (incluso mainMixerNode per Master Post-FX).
+        engine.disconnectNodeOutput(engine.mainMixerNode)
+
         for channel in channels {
             engine.disconnectNodeOutput(channel.player)
             engine.disconnectNodeOutput(channel.eqNode)
             engine.disconnectNodeOutput(channel.muteGateMixer)
-            engine.disconnectNodeOutput(channel.sendVolumeNode)
+            if channel.insertInputAdapter.engine === engine {
+                engine.disconnectNodeOutput(channel.insertInputAdapter)
+            }
+            if let insertNode = channel.insertFXNode, insertNode.engine === engine {
+                engine.disconnectNodeOutput(insertNode)
+            }
+            if channel.insertOutputAdapter.engine === engine {
+                engine.disconnectNodeOutput(channel.insertOutputAdapter)
+            }
+            engine.disconnectNodeOutput(channel.faderMixerNode)
             engine.disconnectNodeOutput(channel.aux1SendNode)
             engine.disconnectNodeOutput(channel.aux2SendNode)
         }
@@ -678,50 +1979,71 @@ class LiveStemBackend: ObservableObject {
             }
         }
 
-        // Elimina eventuali campioni residui dei feedback precedenti.
+        // Elimina eventuali campioni residui del feedback precedente.
         ch7Feedback.reset()
-        ch8Feedback.reset()
 
-        // 6. Configurazione PAD FX: Reverb.
-        masterFXNode.loadFactoryPreset(.largeHall)
-        masterFXNode.wetDryMix = 100.0
+        // 5. MASTER OUTPUT: MainMixerNode -> (Master FX ->) masterPostFXMixer -> OutputNode.
+        if let masterNode = masterFXNode {
+            let masterInFmt = masterFXInputFormat
+                ?? validatedPluginFormat(masterNode.inputFormat(forBus: 0))
+            let masterOutFmt = masterFXOutputFormat
+                ?? validatedPluginFormat(masterNode.outputFormat(forBus: 0))
 
-        // 7. Configurazione effetti AUX selezionati.
-        configureAuxEffectNode(
-            aux1FXNode,
-            type: aux1EffectType,
-            aux: 1
-        )
+            engine.connect(
+                engine.mainMixerNode,
+                to: masterPluginInputAdapter,
+                format: stereoFormat
+            )
+            engine.connect(
+                masterPluginInputAdapter,
+                to: masterNode,
+                format: masterInFmt
+            )
+            engine.connect(
+                masterNode,
+                to: masterPluginOutputAdapter,
+                format: masterOutFmt
+            )
+            engine.connect(
+                masterPluginOutputAdapter,
+                to: masterPostFXMixer,
+                format: stereoFormat
+            )
+        } else {
+            engine.connect(
+                engine.mainMixerNode,
+                to: masterPostFXMixer,
+                format: stereoFormat
+            )
+        }
 
-        configureAuxEffectNode(
-            aux2FXNode,
-            type: aux2EffectType,
-            aux: 2
-        )
-
-        // 8. PAD FX -> Main Mixer.
         engine.connect(
-            masterFXMixer,
-            to: masterFXNode,
-            format: stereoFormat
+            masterPostFXMixer,
+            to: engine.outputNode,
+            format: nil
         )
 
-        engine.connect(
-            masterFXNode,
-            to: engine.mainMixerNode,
-            format: stereoFormat
-        )
-
-        // 9. AUX1:
+        // 6. AUX1:
         // Send stereo -> input adapter -> plugin -> output adapter -> CH7.
         let activeAux1FXNode: AVAudioNode =
             aux1CustomFXNode ?? aux1FXNode
 
-        let aux1PluginInputFormat =
-            activeAux1FXNode.inputFormat(forBus: 0)
+        let aux1PluginInputFormat: AVAudioFormat
+        let aux1PluginOutputFormat: AVAudioFormat
 
-        let aux1PluginOutputFormat =
-            activeAux1FXNode.outputFormat(forBus: 0)
+        if aux1CustomFXNode != nil,
+           let customIn = aux1CustomInputFormat,
+           let customOut = aux1CustomOutputFormat {
+            aux1PluginInputFormat = customIn
+            aux1PluginOutputFormat = customOut
+        } else {
+            aux1PluginInputFormat = validatedPluginFormat(
+                activeAux1FXNode.inputFormat(forBus: 0)
+            )
+            aux1PluginOutputFormat = validatedPluginFormat(
+                activeAux1FXNode.outputFormat(forBus: 0)
+            )
+        }
 
         print(
             "[AUX1] Plugin input: " +
@@ -759,16 +2081,27 @@ class LiveStemBackend: ObservableObject {
             format: stereoFormat
         )
 
-        // 10. AUX2:
+        // 7. AUX2:
         // Send stereo -> input adapter -> plugin -> output adapter -> CH8.
         let activeAux2FXNode: AVAudioNode =
             aux2CustomFXNode ?? aux2FXNode
 
-        let aux2PluginInputFormat =
-            activeAux2FXNode.inputFormat(forBus: 0)
+        let aux2PluginInputFormat: AVAudioFormat
+        let aux2PluginOutputFormat: AVAudioFormat
 
-        let aux2PluginOutputFormat =
-            activeAux2FXNode.outputFormat(forBus: 0)
+        if aux2CustomFXNode != nil,
+           let customIn = aux2CustomInputFormat,
+           let customOut = aux2CustomOutputFormat {
+            aux2PluginInputFormat = customIn
+            aux2PluginOutputFormat = customOut
+        } else {
+            aux2PluginInputFormat = validatedPluginFormat(
+                activeAux2FXNode.inputFormat(forBus: 0)
+            )
+            aux2PluginOutputFormat = validatedPluginFormat(
+                activeAux2FXNode.outputFormat(forBus: 0)
+            )
+        }
 
         print(
             "[AUX2] Plugin input: " +
@@ -806,26 +2139,121 @@ class LiveStemBackend: ObservableObject {
             format: stereoFormat
         )
 
-        // 11. Ricostruzione degli 8 canali.
+        // 8. Ricostruzione degli 8 canali e tap dB meter (canali + master post-FX stereo).
         for channel in channels {
             connectChannelGraph(channel)
+            channel.installMeterTap()
         }
+        installMasterMeterTap()
 
-        // 12. Prepara l'engine.
+        // 9. Prepara l'engine.
         engine.prepare()
 
         print(
-            "[AUDIO GRAPH] Routing PAD FX + AUX1 + AUX2 " +
-            "+ feedback incrociato ricostruito."
+            "[AUDIO GRAPH] Routing Insert per canale + AUX1 + AUX2 + Master Post-FX ricostruito."
         )
     }
 
     // MARK: - AUX Effect Selection
 
+    private enum PluginFormatValidation {
+        case valid(input: AVAudioFormat, output: AVAudioFormat)
+        case invalid(String)
+    }
+
+    private func negotiatePluginFormats(
+        for plugin: AVAudioUnit,
+        engineSampleRate: Double
+    ) -> PluginFormatValidation {
+        let au = plugin.auAudioUnit
+
+        guard au.inputBusses.count > 0,
+              au.outputBusses.count > 0 else {
+            return .invalid("Plugin senza bus audio I/O compatibili.")
+        }
+
+        if let caps = au.channelCapabilities, caps.count >= 2 {
+            var supportsStereoOrMono = false
+            var idx = 0
+
+            while idx + 1 < caps.count {
+                let inCap = caps[idx].intValue
+                let outCap = caps[idx + 1].intValue
+                let inOK = (inCap < 0 || inCap == 1 || inCap == 2)
+                let outOK = (outCap < 0 || outCap == 1 || outCap == 2)
+
+                if inOK && outOK {
+                    supportsStereoOrMono = true
+                    break
+                }
+                idx += 2
+            }
+
+            if !supportsStereoOrMono {
+                return .invalid("Plugin surround non compatibile: scegli la versione Stereo (2->2).")
+            }
+        }
+
+        var candidates: [(AVAudioFormat, AVAudioFormat)] = [
+            (stereoFormat, stereoFormat)
+        ]
+
+        if engineSampleRate > 0 && engineSampleRate != 44100.0,
+           let stereoEngine = AVAudioFormat(
+            standardFormatWithSampleRate: engineSampleRate,
+            channels: 2
+           ) {
+            candidates.append((stereoEngine, stereoEngine))
+        }
+
+        if let mono441 = AVAudioFormat(
+            standardFormatWithSampleRate: 44100.0,
+            channels: 1
+        ) {
+            candidates.append((mono441, stereoFormat))
+
+            if engineSampleRate > 0 && engineSampleRate != 44100.0,
+               let monoEngine = AVAudioFormat(
+                standardFormatWithSampleRate: engineSampleRate,
+                channels: 1
+               ),
+               let stereoEngine = AVAudioFormat(
+                standardFormatWithSampleRate: engineSampleRate,
+                channels: 2
+               ) {
+                candidates.append((monoEngine, stereoEngine))
+            }
+
+            candidates.append((mono441, mono441))
+        }
+
+        var lastErrorDescription = "Formato audio non supportato."
+
+        for (inFmt, outFmt) in candidates {
+            do {
+                try au.inputBusses[0].setFormat(inFmt)
+                try au.outputBusses[0].setFormat(outFmt)
+                try au.allocateRenderResources()
+                if au.renderResourcesAllocated {
+                    au.deallocateRenderResources()
+                }
+                return .valid(input: inFmt, output: outFmt)
+            } catch {
+                if au.renderResourcesAllocated {
+                    au.deallocateRenderResources()
+                }
+                lastErrorDescription = error.localizedDescription
+            }
+        }
+
+        return .invalid("Plugin non compatibile stereo: \(lastErrorDescription)")
+    }
+
     func setAux1Plugin(_ component: AVAudioUnitComponent) {
         let requestID = UUID()
         aux1PluginLoadRequestID = requestID
         aux1PluginError = nil
+        let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
 
         print("[AUX1] Caricamento plugin: \(component.name)")
 
@@ -833,6 +2261,9 @@ class LiveStemBackend: ObservableObject {
             with: component.audioComponentDescription,
             options: []
         ) { [weak self] audioUnit, error in
+            let validation = audioUnit.flatMap {
+                self?.negotiatePluginFormats(for: $0, engineSampleRate: engineSampleRate)
+            }
 
             DispatchQueue.main.async {
                 guard let self = self,
@@ -846,75 +2277,157 @@ class LiveStemBackend: ObservableObject {
                     return
                 }
 
-                guard let audioUnit = audioUnit else {
+                guard let audioUnit = audioUnit,
+                      let validation = validation else {
                     self.aux1PluginError =
                         "Impossibile istanziare il plugin."
                     return
                 }
 
-                self.installAux1Plugin(
-                    audioUnit,
-                    name: component.name
-                )
+                switch validation {
+                case .valid(let inFmt, let outFmt):
+                    self.installAux1Plugin(
+                        audioUnit,
+                        name: component.name,
+                        inputFormat: inFmt,
+                        outputFormat: outFmt
+                    )
+
+                case .invalid(let reason):
+                    self.aux1PluginError = reason
+                    print("[AUX1 UNSUPPORTED] \(component.name): \(reason)")
+                }
             }
         }
     }
 
-    private func installAux1Plugin(
-        _ plugin: AVAudioUnit,
-        name: String
+    private func performAudioGraphUpdate(
+        resumeIfPlaying: Bool,
+        mutation: () -> Void
     ) {
-        let resumePlayback = isPlaying
+        let totalStart = HostTimeClock.nowTicks()
+        PerfLogger.shared.pushContext("performAudioGraphUpdate")
+        defer { PerfLogger.shared.popContext() }
 
         let pauseHostTime = mach_absolute_time()
 
-        for channel in channels {
-            channel.pauseForGraphRebuild(atHostTime: pauseHostTime)
-        }
-
-        engine.stop()
-
-        if let oldPlugin = aux1CustomFXNode {
-            engine.disconnectNodeInput(oldPlugin)
-            engine.disconnectNodeOutput(oldPlugin)
-
-            if oldPlugin.engine === engine {
-                engine.detach(oldPlugin)
+        if resumeIfPlaying {
+            for channel in channels {
+                channel.pauseForGraphRebuild(atHostTime: pauseHostTime)
             }
         }
+        let pauseMs = HostTimeClock.milliseconds(from: totalStart)
 
-        aux1CustomFXNode = plugin
-        aux1PluginName = name
-        aux1PluginError = nil
+        isReconfiguringAudioGraph = true
+        let stopStart = HostTimeClock.nowTicks()
+        engine.stop()
+        let stopMs = HostTimeClock.milliseconds(from: stopStart)
 
+        let rebuildStart = HostTimeClock.nowTicks()
+        mutation()
         rebuildFullAudioGraph()
+        let rebuildMs = HostTimeClock.milliseconds(from: rebuildStart)
 
-        print("[AUX1] Plugin installato: \(name)")
+        isReconfiguringAudioGraph = false
 
-        if resumePlayback {
+        let startStart = HostTimeClock.nowTicks()
+        var resumeMs = 0.0
+        if resumeIfPlaying {
             startEngine()
+            let resumeStart = HostTimeClock.nowTicks()
 
             let channelsToResume = channels.filter {
                 $0.prepareResumeAfterGraphRebuild()
             }
 
             let startHostTime = mach_absolute_time()
-                + AVAudioTime.hostTime(forSeconds: 0.15)
+                + AVAudioTime.hostTime(forSeconds: 0.12)
 
             for channel in channelsToResume {
                 channel.resumeAfterGraphRebuild(atHostTime: startHostTime)
             }
 
             isPlaying = !channelsToResume.isEmpty
+            resumeMs = HostTimeClock.milliseconds(from: resumeStart)
         } else {
+            startEngine()
             isPlaying = false
         }
+        let startAndResumeMs = HostTimeClock.milliseconds(from: startStart)
+        let totalMs = HostTimeClock.milliseconds(from: totalStart)
+
+        if totalMs >= 150.0 {
+            PerfLogger.shared.log(String(
+                format: "[PERF GRAPH] rebuild playing=%@ pause=%.1fms stop=%.1fms graph=%.1fms start=%.1fms resume=%.1fms TOTAL=%.1fms",
+                resumeIfPlaying ? "YES" : "NO",
+                pauseMs,
+                stopMs,
+                rebuildMs,
+                startAndResumeMs - resumeMs,
+                resumeMs,
+                totalMs
+            ))
+        }
+    }
+
+    private func installAux1Plugin(
+        _ plugin: AVAudioUnit,
+        name: String,
+        inputFormat: AVAudioFormat,
+        outputFormat: AVAudioFormat
+    ) {
+        pluginWindowManager.closeWindow(for: .aux1)
+        let resumePlayback = isPlaying
+
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            if let oldPlugin = aux1CustomFXNode {
+                engine.disconnectNodeInput(oldPlugin)
+                engine.disconnectNodeOutput(oldPlugin)
+
+                if oldPlugin.engine === engine {
+                    engine.detach(oldPlugin)
+                }
+            }
+
+            aux1CustomFXNode = plugin
+            aux1CustomInputFormat = inputFormat
+            aux1CustomOutputFormat = outputFormat
+            aux1PluginName = name
+            aux1PluginError = nil
+            if let defaultDesc = Self.defaultAux1Config.componentDescription,
+               descriptorMatches(plugin, defaultDesc) {
+                applyFullState(Self.defaultAux1Config.fullStateData, to: plugin)
+            }
+        }
+
+        print("[AUX1] Plugin installato: \(name)")
+    }
+
+    func openAux1GUI(forceGeneric: Bool = false) {
+        let activeUnit: AVAudioUnit = aux1CustomFXNode ?? aux1FXNode
+        let title = "AUX 1 — \(aux1PluginName ?? aux1EffectType.defaultDisplayName)"
+
+        pluginWindowManager.openGUI(
+            for: activeUnit,
+            slot: .aux1,
+            title: title,
+            forceGeneric: forceGeneric
+        ) { [weak self] in
+            guard let self = self else { return false }
+            return (self.aux1CustomFXNode ?? self.aux1FXNode) === activeUnit
+        }
+    }
+
+    func clearAux1Plugin() {
+        guard aux1CustomFXNode != nil || aux1PluginName != nil else { return }
+        setAux1EffectType(aux1EffectType)
     }
 
     func setAux2Plugin(_ component: AVAudioUnitComponent) {
         let requestID = UUID()
         aux2PluginLoadRequestID = requestID
         aux2PluginError = nil
+        let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
 
         print("[AUX2] Caricamento plugin: \(component.name)")
 
@@ -922,6 +2435,9 @@ class LiveStemBackend: ObservableObject {
             with: component.audioComponentDescription,
             options: []
         ) { [weak self] audioUnit, error in
+            let validation = audioUnit.flatMap {
+                self?.negotiatePluginFormats(for: $0, engineSampleRate: engineSampleRate)
+            }
 
             DispatchQueue.main.async {
                 guard let self = self,
@@ -935,184 +2451,444 @@ class LiveStemBackend: ObservableObject {
                     return
                 }
 
-                guard let audioUnit = audioUnit else {
+                guard let audioUnit = audioUnit,
+                      let validation = validation else {
                     self.aux2PluginError =
                         "Impossibile istanziare il plugin."
                     return
                 }
 
-                self.installAux2Plugin(
-                    audioUnit,
-                    name: component.name
-                )
+                switch validation {
+                case .valid(let inFmt, let outFmt):
+                    self.installAux2Plugin(
+                        audioUnit,
+                        name: component.name,
+                        inputFormat: inFmt,
+                        outputFormat: outFmt
+                    )
+
+                case .invalid(let reason):
+                    self.aux2PluginError = reason
+                    print("[AUX2 UNSUPPORTED] \(component.name): \(reason)")
+                }
             }
         }
     }
 
     private func installAux2Plugin(
         _ plugin: AVAudioUnit,
-        name: String
+        name: String,
+        inputFormat: AVAudioFormat,
+        outputFormat: AVAudioFormat
     ) {
+        pluginWindowManager.closeWindow(for: .aux2)
         let resumePlayback = isPlaying
 
-        let pauseHostTime = mach_absolute_time()
+        let isDefaultAux2Plugin = Self.defaultAux2Config.componentDescription.map {
+            descriptorMatches(plugin, $0)
+        } ?? false
 
-        for channel in channels {
-            channel.pauseForGraphRebuild(atHostTime: pauseHostTime)
-        }
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            if let oldPlugin = aux2CustomFXNode {
+                engine.disconnectNodeInput(oldPlugin)
+                engine.disconnectNodeOutput(oldPlugin)
 
-        engine.stop()
+                if oldPlugin.engine === engine {
+                    engine.detach(oldPlugin)
+                }
+            }
 
-        if let oldPlugin = aux2CustomFXNode {
-            engine.disconnectNodeInput(oldPlugin)
-            engine.disconnectNodeOutput(oldPlugin)
-
-            if oldPlugin.engine === engine {
-                engine.detach(oldPlugin)
+            aux2CustomFXNode = plugin
+            aux2CustomInputFormat = inputFormat
+            aux2CustomOutputFormat = outputFormat
+            aux2PluginName = name
+            aux2PluginError = nil
+            if isDefaultAux2Plugin {
+                applyFullState(Self.defaultAux2Config.fullStateData, to: plugin)
+                applyJ37CustomDefaults(to: plugin)
             }
         }
 
-        aux2CustomFXNode = plugin
-        aux2PluginName = name
-        aux2PluginError = nil
-
-        rebuildFullAudioGraph()
-
+        refreshAux2ParameterBindings()
+        if isDefaultAux2Plugin {
+            applyDefaultDelayTempoToAux2()
+        }
         print("[AUX2] Plugin installato: \(name)")
+    }
 
-        if resumePlayback {
-            startEngine()
+    func openAux2GUI(forceGeneric: Bool = false) {
+        let activeUnit: AVAudioUnit = aux2CustomFXNode ?? aux2FXNode
+        let title = "AUX 2 — \(aux2PluginName ?? aux2EffectType.defaultDisplayName)"
 
-            let channelsToResume = channels.filter {
-                $0.prepareResumeAfterGraphRebuild()
+        pluginWindowManager.openGUI(
+            for: activeUnit,
+            slot: .aux2,
+            title: title,
+            forceGeneric: forceGeneric
+        ) { [weak self] in
+            guard let self = self else { return false }
+            return (self.aux2CustomFXNode ?? self.aux2FXNode) === activeUnit
+        }
+    }
+
+    func clearAux2Plugin() {
+        guard aux2CustomFXNode != nil || aux2PluginName != nil else { return }
+        setAux2EffectType(aux2EffectType)
+    }
+
+    // MARK: - Per-Channel Insert FX (CH1..CH8)
+
+    func setChannelInsertPlugin(at index: Int, component: AVAudioUnitComponent) {
+        guard index >= 0 && index < channels.count else { return }
+        let channel = channels[index]
+        let requestID = UUID()
+        channel.insertLoadRequestID = requestID
+        channel.insertPluginError = nil
+        let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+
+        print("[CH\(index + 1) INSERT] Caricamento plugin: \(component.name)")
+
+        AVAudioUnit.instantiate(
+            with: component.audioComponentDescription,
+            options: []
+        ) { [weak self, weak channel] audioUnit, error in
+            let validation = audioUnit.flatMap {
+                self?.negotiatePluginFormats(for: $0, engineSampleRate: engineSampleRate)
             }
 
-            let startHostTime = mach_absolute_time()
-                + AVAudioTime.hostTime(forSeconds: 0.15)
+            DispatchQueue.main.async {
+                guard let self = self,
+                      let channel = channel,
+                      channel.insertLoadRequestID == requestID else {
+                    return
+                }
 
-            for channel in channelsToResume {
-                channel.resumeAfterGraphRebuild(atHostTime: startHostTime)
+                if let error = error {
+                    channel.insertPluginError = error.localizedDescription
+                    print("[CH\(index + 1) INSERT ERROR] \(error.localizedDescription)")
+                    return
+                }
+
+                guard let audioUnit = audioUnit,
+                      let validation = validation else {
+                    channel.insertPluginError = "Impossibile istanziare il plugin."
+                    return
+                }
+
+                switch validation {
+                case .valid(let inFmt, let outFmt):
+                    self.installChannelInsertPlugin(
+                        at: index,
+                        plugin: audioUnit,
+                        name: component.name,
+                        inputFormat: inFmt,
+                        outputFormat: outFmt
+                    )
+
+                case .invalid(let reason):
+                    channel.insertPluginError = reason
+                    print("[CH\(index + 1) INSERT UNSUPPORTED] \(component.name): \(reason)")
+                }
+            }
+        }
+    }
+
+    func setChannelInsertBuiltIn(at index: Int, type: AuxEffectType) {
+        guard index >= 0 && index < channels.count else { return }
+        let channel = channels[index]
+        channel.insertLoadRequestID = UUID()
+
+        let builtInNode = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
+        let inFmt = validatedPluginFormat(builtInNode.inputFormat(forBus: 0))
+        let outFmt = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
+
+        installChannelInsertPlugin(
+            at: index,
+            plugin: builtInNode,
+            name: type.defaultDisplayName,
+            inputFormat: inFmt,
+            outputFormat: outFmt
+        )
+    }
+
+    private func detachAndClearNode(_ node: AVAudioUnit?) {
+        guard let node = node else { return }
+        if node.engine === engine {
+            engine.disconnectNodeInput(node)
+            engine.disconnectNodeOutput(node)
+            engine.detach(node)
+        }
+    }
+
+    private func installChannelInsertPlugin(
+        at index: Int,
+        plugin: AVAudioUnit,
+        name: String,
+        inputFormat: AVAudioFormat,
+        outputFormat: AVAudioFormat
+    ) {
+        guard index >= 0 && index < channels.count else { return }
+        let channel = channels[index]
+        pluginWindowManager.closeWindow(for: .channelInsert(index))
+        let resumePlayback = isPlaying
+
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            detachAndClearNode(channel.insertFXNode)
+            channel.insertFXNode = plugin
+            channel.insertInputFormat = inputFormat
+            channel.insertOutputFormat = outputFormat
+            channel.insertPluginName = name
+            channel.insertPluginError = nil
+            if let defaultDesc = Self.defaultPadConfig.componentDescription,
+               descriptorMatches(plugin, defaultDesc) {
+                applyFullState(Self.defaultPadConfig.fullStateData, to: plugin)
+                applyMetaFlangerCustomDefaults(to: plugin)
+            }
+            channel.applyInsertBypassState()
+        }
+
+        print("[CH\(index + 1) INSERT] Plugin installato: \(name)")
+    }
+
+    func clearChannelInsert(at index: Int) {
+        guard index >= 0 && index < channels.count else { return }
+        let channel = channels[index]
+        channel.insertLoadRequestID = UUID()
+        pluginWindowManager.closeWindow(for: .channelInsert(index))
+
+        guard channel.insertFXNode != nil || channel.insertPluginName != nil || channel.insertPluginError != nil else {
+            return
+        }
+
+        let resumePlayback = isPlaying
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            detachAndClearNode(channel.insertFXNode)
+            channel.insertFXNode = nil
+            channel.insertInputFormat = nil
+            channel.insertOutputFormat = nil
+            channel.insertPluginName = nil
+            channel.insertPluginError = nil
+        }
+
+        print("[CH\(index + 1) INSERT] Insert rimosso (bypass diretto).")
+    }
+
+    func openChannelInsertGUI(at index: Int, forceGeneric: Bool = false) {
+        guard index >= 0 && index < channels.count else { return }
+        let channel = channels[index]
+        guard let activeUnit = channel.insertFXNode else { return }
+        let title = "CH \(index + 1) INSERT — \(channel.insertPluginName ?? "Plugin")"
+
+        pluginWindowManager.openGUI(
+            for: activeUnit,
+            slot: .channelInsert(index),
+            title: title,
+            forceGeneric: forceGeneric
+        ) { [weak channel] in
+            guard let channel = channel else { return false }
+            return channel.insertFXNode === activeUnit
+        }
+    }
+
+    // MARK: - MASTER FX (Post-MainMixer Output)
+
+    func setMasterPlugin(_ component: AVAudioUnitComponent) {
+        let requestID = UUID()
+        masterPluginLoadRequestID = requestID
+        masterPluginError = nil
+        let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+
+        print("[MASTER FX] Caricamento plugin: \(component.name)")
+
+        AVAudioUnit.instantiate(
+            with: component.audioComponentDescription,
+            options: []
+        ) { [weak self] audioUnit, error in
+            let validation = audioUnit.flatMap {
+                self?.negotiatePluginFormats(for: $0, engineSampleRate: engineSampleRate)
             }
 
-            isPlaying = !channelsToResume.isEmpty
-        } else {
-            isPlaying = false
+            DispatchQueue.main.async {
+                guard let self = self,
+                      self.masterPluginLoadRequestID == requestID else {
+                    return
+                }
+
+                if let error = error {
+                    self.masterPluginError = error.localizedDescription
+                    print("[MASTER FX ERROR] \(error.localizedDescription)")
+                    return
+                }
+
+                guard let audioUnit = audioUnit,
+                      let validation = validation else {
+                    self.masterPluginError = "Impossibile istanziare il plugin."
+                    return
+                }
+
+                switch validation {
+                case .valid(let inFmt, let outFmt):
+                    self.installMasterPlugin(
+                        audioUnit,
+                        name: component.name,
+                        inputFormat: inFmt,
+                        outputFormat: outFmt
+                    )
+
+                case .invalid(let reason):
+                    self.masterPluginError = reason
+                    print("[MASTER FX UNSUPPORTED] \(component.name): \(reason)")
+                }
+            }
+        }
+    }
+
+    func setMasterBuiltInEffect(_ type: AuxEffectType) {
+        masterPluginLoadRequestID = UUID()
+        let builtInNode = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
+        let inFmt = validatedPluginFormat(builtInNode.inputFormat(forBus: 0))
+        let outFmt = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
+
+        installMasterPlugin(
+            builtInNode,
+            name: type.defaultDisplayName,
+            inputFormat: inFmt,
+            outputFormat: outFmt
+        )
+    }
+
+    private func installMasterPlugin(
+        _ plugin: AVAudioUnit,
+        name: String,
+        inputFormat: AVAudioFormat,
+        outputFormat: AVAudioFormat
+    ) {
+        pluginWindowManager.closeWindow(for: .master)
+        let resumePlayback = isPlaying
+
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            detachAndClearNode(masterFXNode)
+            masterFXNode = plugin
+            masterFXInputFormat = inputFormat
+            masterFXOutputFormat = outputFormat
+            masterPluginName = name
+            masterPluginError = nil
+            if let defaultDesc = Self.defaultMasterConfig.componentDescription,
+               descriptorMatches(plugin, defaultDesc) {
+                applyFullState(Self.defaultMasterConfig.fullStateData, to: plugin)
+                applyL1UltramaximizerCustomDefaults(to: plugin)
+            }
+        }
+
+        print("[MASTER FX] Plugin installato: \(name)")
+    }
+
+    func clearMasterPlugin() {
+        masterPluginLoadRequestID = UUID()
+        pluginWindowManager.closeWindow(for: .master)
+
+        guard masterFXNode != nil || masterPluginName != nil || masterPluginError != nil else {
+            return
+        }
+
+        let resumePlayback = isPlaying
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            detachAndClearNode(masterFXNode)
+            masterFXNode = nil
+            masterFXInputFormat = nil
+            masterFXOutputFormat = nil
+            masterPluginName = nil
+            masterPluginError = nil
+        }
+
+        print("[MASTER FX] Master FX rimosso (bypass diretto).")
+    }
+
+    func openMasterGUI(forceGeneric: Bool = false) {
+        guard let activeUnit = masterFXNode else { return }
+        let title = "MASTER FX — \(masterPluginName ?? "Plugin")"
+
+        pluginWindowManager.openGUI(
+            for: activeUnit,
+            slot: .master,
+            title: title,
+            forceGeneric: forceGeneric
+        ) { [weak self] in
+            guard let self = self else { return false }
+            return self.masterFXNode === activeUnit
         }
     }
 
     func setAux1EffectType(_ type: AuxEffectType) {
         guard type != aux1EffectType ||
-            aux1CustomFXNode != nil else {
+            aux1CustomFXNode != nil ||
+            aux1PluginName != nil else {
             return
         }
 
+        pluginWindowManager.closeWindow(for: .aux1)
         aux1PluginLoadRequestID = UUID()
-
         let resumePlayback = isPlaying
-        let pauseHostTime = mach_absolute_time()
 
-        for channel in channels {
-            channel.pauseForGraphRebuild(atHostTime: pauseHostTime)
-        }
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            if let customPlugin = aux1CustomFXNode {
+                engine.disconnectNodeInput(customPlugin)
+                engine.disconnectNodeOutput(customPlugin)
 
-        engine.stop()
-
-        if let customPlugin = aux1CustomFXNode {
-            engine.disconnectNodeInput(customPlugin)
-            engine.disconnectNodeOutput(customPlugin)
-
-            if customPlugin.engine === engine {
-                engine.detach(customPlugin)
-            }
-        }
-
-        aux1CustomFXNode = nil
-        aux1PluginName = nil
-        aux1PluginError = nil
-
-        aux1EffectType = type
-        aux1FXNode = makeAuxEffectNode(for: type)
-
-        rebuildFullAudioGraph()
-
-        if resumePlayback {
-            startEngine()
-
-            let channelsToResume = channels.filter {
-                $0.prepareResumeAfterGraphRebuild()
+                if customPlugin.engine === engine {
+                    engine.detach(customPlugin)
+                }
             }
 
-            let startHostTime = mach_absolute_time()
-                + AVAudioTime.hostTime(forSeconds: 0.15)
+            aux1CustomFXNode = nil
+            aux1CustomInputFormat = nil
+            aux1CustomOutputFormat = nil
+            aux1PluginName = nil
+            aux1PluginError = nil
 
-            for channel in channelsToResume {
-                channel.resumeAfterGraphRebuild(atHostTime: startHostTime)
-            }
-
-            isPlaying = !channelsToResume.isEmpty
-        } else {
-            isPlaying = false
+            aux1EffectType = type
+            aux1FXNode = makeAuxEffectNode(for: type, aux: 1)
         }
     }
 
     func setAux2EffectType(_ type: AuxEffectType) {
         guard type != aux2EffectType ||
-            aux2CustomFXNode != nil else {
+            aux2CustomFXNode != nil ||
+            aux2PluginName != nil else {
             return
         }
 
+        pluginWindowManager.closeWindow(for: .aux2)
         aux2PluginLoadRequestID = UUID()
-
         let resumePlayback = isPlaying
-        let pauseHostTime = mach_absolute_time()
 
-        for channel in channels {
-            channel.pauseForGraphRebuild(atHostTime: pauseHostTime)
-        }
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            if let customPlugin = aux2CustomFXNode {
+                engine.disconnectNodeInput(customPlugin)
+                engine.disconnectNodeOutput(customPlugin)
 
-        engine.stop()
-
-        if let customPlugin = aux2CustomFXNode {
-            engine.disconnectNodeInput(customPlugin)
-            engine.disconnectNodeOutput(customPlugin)
-
-            if customPlugin.engine === engine {
-                engine.detach(customPlugin)
-            }
-        }
-
-        aux2CustomFXNode = nil
-        aux2PluginName = nil
-        aux2PluginError = nil
-
-        aux2EffectType = type
-        aux2FXNode = makeAuxEffectNode(for: type)
-
-        rebuildFullAudioGraph()
-
-        if resumePlayback {
-            startEngine()
-
-            let channelsToResume = channels.filter {
-                $0.prepareResumeAfterGraphRebuild()
+                if customPlugin.engine === engine {
+                    engine.detach(customPlugin)
+                }
             }
 
-            let startHostTime = mach_absolute_time()
-                + AVAudioTime.hostTime(forSeconds: 0.15)
+            aux2CustomFXNode = nil
+            aux2CustomInputFormat = nil
+            aux2CustomOutputFormat = nil
+            aux2PluginName = nil
+            aux2PluginError = nil
 
-            for channel in channelsToResume {
-                channel.resumeAfterGraphRebuild(atHostTime: startHostTime)
-            }
-
-            isPlaying = !channelsToResume.isEmpty
-        } else {
-            isPlaying = false
+            aux2EffectType = type
+            aux2FXNode = makeAuxEffectNode(for: type, aux: 2)
         }
+
+        refreshAux2ParameterBindings()
     }
 
     // MARK: - AUX Effect Parameters
 
     private func applyAux1Parameters() {
+        guard !isApplyingLoadedAuxParameters else { return }
         configureAuxEffectNode(
             aux1FXNode,
             type: aux1EffectType,
@@ -1121,6 +2897,7 @@ class LiveStemBackend: ObservableObject {
     }
 
     private func applyAux2Parameters() {
+        guard !isApplyingLoadedAuxParameters else { return }
         configureAuxEffectNode(
             aux2FXNode,
             type: aux2EffectType,
@@ -1139,24 +2916,25 @@ class LiveStemBackend: ObservableObject {
                 return
             }
 
-            if aux == 1 {
-                reverb.wetDryMix = aux1ReverbWetDry
+            if aux == 0 {
+                reverb.wetDryMix = 100.0
             } else {
-                reverb.wetDryMix = aux2ReverbWetDry
+                reverb.wetDryMix = aux == 1
+                    ? aux1ReverbWetDry
+                    : aux2ReverbWetDry
             }
-
-            reverb.loadFactoryPreset(.mediumHall)
-
-            reverb.wetDryMix = aux == 1
-                ? aux1ReverbWetDry
-                : aux2ReverbWetDry
 
         case .delay:
             guard let delay = node as? AVAudioUnitDelay else {
                 return
             }
 
-            if aux == 1 {
+            if aux == 0 {
+                delay.delayTime = 0.254
+                delay.feedback = 60.0
+                delay.lowPassCutoff = 15000.0
+                delay.wetDryMix = 100.0
+            } else if aux == 1 {
                 delay.delayTime = aux1DelayTime
                 delay.feedback = aux1DelayFeedback
                 delay.lowPassCutoff = aux1DelayLowPass
@@ -1173,9 +2951,10 @@ class LiveStemBackend: ObservableObject {
                 return
             }
 
-            distortion.loadFactoryPreset(.drumsBitBrush)
-
-            if aux == 1 {
+            if aux == 0 {
+                distortion.preGain = 0.0
+                distortion.wetDryMix = 100.0
+            } else if aux == 1 {
                 distortion.preGain = aux1DistortionPreGain
                 distortion.wetDryMix = aux1DistortionWetDry
             } else {
@@ -1186,18 +2965,29 @@ class LiveStemBackend: ObservableObject {
     }
 
     private func makeAuxEffectNode(
-        for type: AuxEffectType
+        for type: AuxEffectType,
+        aux: Int,
+        reverbPreset: AVAudioUnitReverbPreset = .mediumHall
     ) -> AVAudioUnitEffect {
+        let node: AVAudioUnitEffect
+
         switch type {
         case .reverb:
-            return AVAudioUnitReverb()
+            let reverb = AVAudioUnitReverb()
+            reverb.loadFactoryPreset(reverbPreset)
+            node = reverb
 
         case .delay:
-            return AVAudioUnitDelay()
+            node = AVAudioUnitDelay()
 
         case .distortion:
-            return AVAudioUnitDistortion()
+            let distortion = AVAudioUnitDistortion()
+            distortion.loadFactoryPreset(.drumsBitBrush)
+            node = distortion
         }
+
+        configureAuxEffectNode(node, type: type, aux: aux)
+        return node
     }
 
     // MARK: - Audio Engine
@@ -1237,17 +3027,23 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
-    private func isChannelGraphValid(
+    private func isChannelLocalGraphValid(
         _ channel: AudioChannelStrip
     ) -> Bool {
-        let nodes: [AVAudioNode] = [
+        var nodes: [AVAudioNode] = [
             channel.player,
             channel.eqNode,
             channel.muteGateMixer,
-            channel.sendVolumeNode,
+            channel.faderMixerNode,
             channel.aux1SendNode,
             channel.aux2SendNode
         ]
+
+        if let insertNode = channel.insertFXNode {
+            nodes.append(channel.insertInputAdapter)
+            nodes.append(insertNode)
+            nodes.append(channel.insertOutputAdapter)
+        }
 
         guard nodes.allSatisfy({ $0.engine === engine }) else {
             return false
@@ -1271,26 +3067,10 @@ class LiveStemBackend: ObservableObject {
             outputBus: 0
         )
 
-        if channel.index == 6 {
-            guard eqOutputs.contains(where: {
-                $0.node === aux1ReturnFaderMixer
-            }) else {
-                return false
-            }
-
-        } else if channel.index == 7 {
-            guard eqOutputs.contains(where: {
-                $0.node === aux2ReturnFaderMixer
-            }) else {
-                return false
-            }
-
-        } else {
-            guard eqOutputs.contains(where: {
-                $0.node === channel.muteGateMixer
-            }) else {
-                return false
-            }
+        guard eqOutputs.contains(where: {
+            $0.node === channel.muteGateMixer
+        }) else {
+            return false
         }
 
         let muteOutputs = engine.outputConnectionPoints(
@@ -1298,63 +3078,46 @@ class LiveStemBackend: ObservableObject {
             outputBus: 0
         )
 
-        guard muteOutputs.contains(where: {
+        if let insertNode = channel.insertFXNode {
+            guard muteOutputs.contains(where: { $0.node === channel.insertInputAdapter }),
+                  engine.outputConnectionPoints(for: channel.insertInputAdapter, outputBus: 0).contains(where: { $0.node === insertNode }),
+                  engine.outputConnectionPoints(for: insertNode, outputBus: 0).contains(where: { $0.node === channel.insertOutputAdapter }),
+                  engine.outputConnectionPoints(for: channel.insertOutputAdapter, outputBus: 0).contains(where: { $0.node === channel.faderMixerNode }) else {
+                return false
+            }
+        } else {
+            guard muteOutputs.contains(where: {
+                $0.node === channel.faderMixerNode
+            }) else {
+                return false
+            }
+        }
+
+        let faderOutputs = engine.outputConnectionPoints(
+            for: channel.faderMixerNode,
+            outputBus: 0
+        )
+
+        guard faderOutputs.contains(where: {
             $0.node === engine.mainMixerNode
         }) else {
             return false
         }
 
-        guard muteOutputs.contains(where: {
-            $0.node === channel.sendVolumeNode
-        }) else {
-            return false
-        }
-
         if channel.index < 6 {
-            guard muteOutputs.contains(where: {
+            guard faderOutputs.contains(where: {
                 $0.node === channel.aux1SendNode
-            }) else {
-                return false
-            }
-
-            guard muteOutputs.contains(where: {
+            }),
+            faderOutputs.contains(where: {
                 $0.node === channel.aux2SendNode
             }) else {
                 return false
             }
 
-        } else if channel.index == 6 {
-            guard muteOutputs.contains(where: {
-                $0.node === channel.aux2SendNode
-            }) else {
-                return false
-            }
-
-        } else if channel.index == 7 {
-            guard muteOutputs.contains(where: {
-                $0.node === channel.aux1SendNode
-            }) else {
-                return false
-            }
-        }
-
-        let padOutputs = engine.outputConnectionPoints(
-            for: channel.sendVolumeNode,
-            outputBus: 0
-        )
-
-        guard padOutputs.contains(where: {
-            $0.node === masterFXMixer
-        }) else {
-            return false
-        }
-
-        if channel.index < 6 {
             let aux1Outputs = engine.outputConnectionPoints(
                 for: channel.aux1SendNode,
                 outputBus: 0
             )
-
             guard aux1Outputs.contains(where: {
                 $0.node === aux1FXMixer
             }) else {
@@ -1365,7 +3128,6 @@ class LiveStemBackend: ObservableObject {
                 for: channel.aux2SendNode,
                 outputBus: 0
             )
-
             guard aux2Outputs.contains(where: {
                 $0.node === aux2FXMixer
             }) else {
@@ -1373,11 +3135,16 @@ class LiveStemBackend: ObservableObject {
             }
 
         } else if channel.index == 6 {
+            guard faderOutputs.contains(where: {
+                $0.node === channel.aux2SendNode
+            }) else {
+                return false
+            }
+
             let sendOutputs = engine.outputConnectionPoints(
                 for: channel.aux2SendNode,
                 outputBus: 0
             )
-
             guard sendOutputs.contains(where: {
                 $0.node === ch7Feedback.sinkNode
             }) else {
@@ -1388,134 +3155,102 @@ class LiveStemBackend: ObservableObject {
                 for: ch7Feedback.sourceNode,
                 outputBus: 0
             )
-
             guard feedbackOutputs.contains(where: {
                 $0.node === aux2FXMixer
             }) else {
                 return false
             }
-
-        } else if channel.index == 7 {
-            let sendOutputs = engine.outputConnectionPoints(
-                for: channel.aux1SendNode,
-                outputBus: 0
-            )
-
-            guard sendOutputs.contains(where: {
-                $0.node === ch8Feedback.sinkNode
-            }) else {
-                return false
-            }
-
-            let feedbackOutputs = engine.outputConnectionPoints(
-                for: ch8Feedback.sourceNode,
-                outputBus: 0
-            )
-
-            guard feedbackOutputs.contains(where: {
-                $0.node === aux1FXMixer
-            }) else {
-                return false
-            }
         }
 
+        return true
+    }
+
+    private func isSharedAudioGraphValid() -> Bool {
         // Verifica routing AUX1.
-        let activeAux1FXNode: AVAudioNode =
-            aux1CustomFXNode ?? aux1FXNode
-
-        let aux1MixerOutputs = engine.outputConnectionPoints(
-            for: aux1FXMixer,
-            outputBus: 0
-        )
-
-        guard aux1MixerOutputs.contains(where: {
-            $0.node === aux1PluginInputAdapter
-        }) else {
-            return false
-        }
-
-        let aux1InputAdapterOutputs = engine.outputConnectionPoints(
-            for: aux1PluginInputAdapter,
-            outputBus: 0
-        )
-
-        guard aux1InputAdapterOutputs.contains(where: {
-            $0.node === activeAux1FXNode
-        }) else {
-            return false
-        }
-
-        let activeAux1Outputs = engine.outputConnectionPoints(
-            for: activeAux1FXNode,
-            outputBus: 0
-        )
-
-        guard activeAux1Outputs.contains(where: {
-            $0.node === aux1PluginOutputAdapter
-        }) else {
-            return false
-        }
-
-        let aux1OutputAdapterOutputs = engine.outputConnectionPoints(
-            for: aux1PluginOutputAdapter,
-            outputBus: 0
-        )
-
-        guard aux1OutputAdapterOutputs.contains(where: {
-            $0.node === channels[6].eqNode
-        }) else {
+        let activeAux1FXNode: AVAudioNode = aux1CustomFXNode ?? aux1FXNode
+        guard engine.outputConnectionPoints(for: aux1FXMixer, outputBus: 0).contains(where: { $0.node === aux1PluginInputAdapter }),
+              engine.outputConnectionPoints(for: aux1PluginInputAdapter, outputBus: 0).contains(where: { $0.node === activeAux1FXNode }),
+              engine.outputConnectionPoints(for: activeAux1FXNode, outputBus: 0).contains(where: { $0.node === aux1PluginOutputAdapter }),
+              engine.outputConnectionPoints(for: aux1PluginOutputAdapter, outputBus: 0).contains(where: { $0.node === channels[6].eqNode }) else {
             return false
         }
 
         // Verifica routing AUX2.
-        let activeAux2FXNode: AVAudioNode =
-            aux2CustomFXNode ?? aux2FXNode
-
-        let aux2MixerOutputs = engine.outputConnectionPoints(
-            for: aux2FXMixer,
-            outputBus: 0
-        )
-
-        guard aux2MixerOutputs.contains(where: {
-            $0.node === aux2PluginInputAdapter
-        }) else {
+        let activeAux2FXNode: AVAudioNode = aux2CustomFXNode ?? aux2FXNode
+        guard engine.outputConnectionPoints(for: aux2FXMixer, outputBus: 0).contains(where: { $0.node === aux2PluginInputAdapter }),
+              engine.outputConnectionPoints(for: aux2PluginInputAdapter, outputBus: 0).contains(where: { $0.node === activeAux2FXNode }),
+              engine.outputConnectionPoints(for: activeAux2FXNode, outputBus: 0).contains(where: { $0.node === aux2PluginOutputAdapter }),
+              engine.outputConnectionPoints(for: aux2PluginOutputAdapter, outputBus: 0).contains(where: { $0.node === channels[7].eqNode }) else {
             return false
         }
 
-        let aux2InputAdapterOutputs = engine.outputConnectionPoints(
-            for: aux2PluginInputAdapter,
+        // Verifica routing MASTER Post-FX.
+        let mainMixerOutputs = engine.outputConnectionPoints(
+            for: engine.mainMixerNode,
             outputBus: 0
         )
 
-        guard aux2InputAdapterOutputs.contains(where: {
-            $0.node === activeAux2FXNode
-        }) else {
-            return false
+        if let masterNode = masterFXNode {
+            guard masterNode.engine === engine,
+                  mainMixerOutputs.contains(where: { $0.node === masterPluginInputAdapter }),
+                  engine.outputConnectionPoints(for: masterPluginInputAdapter, outputBus: 0).contains(where: { $0.node === masterNode }),
+                  engine.outputConnectionPoints(for: masterNode, outputBus: 0).contains(where: { $0.node === masterPluginOutputAdapter }),
+                  engine.outputConnectionPoints(for: masterPluginOutputAdapter, outputBus: 0).contains(where: { $0.node === masterPostFXMixer }) else {
+                return false
+            }
+        } else {
+            guard mainMixerOutputs.contains(where: {
+                $0.node === masterPostFXMixer
+            }) else {
+                return false
+            }
         }
 
-        let activeAux2Outputs = engine.outputConnectionPoints(
-            for: activeAux2FXNode,
+        let masterPostOutputs = engine.outputConnectionPoints(
+            for: masterPostFXMixer,
             outputBus: 0
         )
 
-        guard activeAux2Outputs.contains(where: {
-            $0.node === aux2PluginOutputAdapter
-        }) else {
-            return false
+        return masterPostOutputs.contains(where: {
+            $0.node === engine.outputNode
+        })
+    }
+
+    private func isChannelGraphValid(
+        _ channel: AudioChannelStrip
+    ) -> Bool {
+        return isChannelLocalGraphValid(channel) && isSharedAudioGraphValid()
+    }
+
+    private func ensureChannelsReadyForPlayback(
+        _ candidateChannels: [AudioChannelStrip]
+    ) -> [AudioChannelStrip] {
+        let withFiles = candidateChannels.filter { $0.currentFile != nil }
+        guard !withFiles.isEmpty else { return [] }
+
+        var needsRebuild = !isSharedAudioGraphValid()
+        if !needsRebuild {
+            for channel in withFiles {
+                if !isChannelLocalGraphValid(channel) {
+                    needsRebuild = true
+                    break
+                }
+            }
         }
 
-        let aux2OutputAdapterOutputs = engine.outputConnectionPoints(
-            for: aux2PluginOutputAdapter,
-            outputBus: 0
-        )
-
-        guard aux2OutputAdapterOutputs.contains(where: {
-            $0.node === channels[7].eqNode
-        }) else {
-            return false
+        if needsRebuild {
+            print("[AUDIO GRAPH] Routing non valido, ricostruzione...")
+            rebuildFullAudioGraph()
+            startEngine()
         }
 
-        return true
+        guard engine.isRunning,
+              hasValidOutputFormat(),
+              isSharedAudioGraphValid() else {
+            return []
+        }
+
+        return withFiles.filter { isChannelLocalGraphValid($0) }
     }
 
     private func ensureChannelReady(
@@ -1543,7 +3278,7 @@ class LiveStemBackend: ObservableObject {
 
     // MARK: - Gestione StemPacks
 
-    private func resolveStemPacksDirectory() -> URL? {
+    private func resolveDefaultStemPacksDirectory() -> URL? {
         let fm = FileManager.default
 
         let cwdURL = URL(fileURLWithPath: fm.currentDirectoryPath)
@@ -1570,15 +3305,72 @@ class LiveStemBackend: ObservableObject {
         return nil
     }
 
+    private func resolveStemPacksDirectoryInfo() -> (url: URL?, path: String, isCustom: Bool, error: String?) {
+        let fm = FileManager.default
+
+        if let savedCustom = UserDefaults.standard.string(forKey: Self.customStemPacksDirectoryDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedCustom.isEmpty {
+            let expandedPath = NSString(string: savedCustom).expandingTildeInPath
+            let standardizedURL = URL(fileURLWithPath: expandedPath, isDirectory: true).standardizedFileURL
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: standardizedURL.path, isDirectory: &isDir), isDir.boolValue {
+                return (standardizedURL, standardizedURL.path, true, nil)
+            }
+            return (
+                nil,
+                standardizedURL.path,
+                true,
+                "Cartella StemPacks non trovata: \(standardizedURL.path)"
+            )
+        }
+
+        if let defaultURL = resolveDefaultStemPacksDirectory() {
+            return (defaultURL, defaultURL.path, false, nil)
+        }
+
+        return (nil, "", false, "Cartella 'StemPacks' predefinita non trovata.")
+    }
+
+    private func resolveStemPacksDirectory() -> URL? {
+        return resolveStemPacksDirectoryInfo().url
+    }
+
+    func setCustomStemPacksDirectory(_ url: URL) {
+        let fm = FileManager.default
+        let standardizedURL = url.standardizedFileURL
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: standardizedURL.path, isDirectory: &isDir), isDir.boolValue else {
+            stemPacksDirectoryPath = standardizedURL.path
+            isUsingCustomStemPacksDirectory = true
+            stemPacksDirectoryError = "Il percorso selezionato non è una cartella valida."
+            return
+        }
+
+        UserDefaults.standard.set(standardizedURL.path, forKey: Self.customStemPacksDirectoryDefaultsKey)
+        scanStemPacks()
+    }
+
+    func resetStemPacksDirectoryToDefault() {
+        UserDefaults.standard.removeObject(forKey: Self.customStemPacksDirectoryDefaultsKey)
+        scanStemPacks()
+    }
+
     func scanAndLoadInitialStemPack() {
         scanStemPacks()
         highlightedPackIndex = 0
     }
 
     func scanStemPacks() {
-        guard let rootURL = resolveStemPacksDirectory() else {
-            print("[STEMPACKS] Cartella 'StemPacks' non trovata.")
+        let dirInfo = resolveStemPacksDirectoryInfo()
+        stemPacksDirectoryPath = dirInfo.path
+        isUsingCustomStemPacksDirectory = dirInfo.isCustom
+        stemPacksDirectoryError = dirInfo.error
+
+        guard let rootURL = dirInfo.url else {
+            print("[STEMPACKS] \(dirInfo.error ?? "Cartella 'StemPacks' non trovata.")")
             availablePacks = []
+            highlightedPackIndex = 0
             return
         }
 
@@ -1589,10 +3381,17 @@ class LiveStemBackend: ObservableObject {
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
+            stemPacksDirectoryError = "Impossibile leggere il contenuto di \(rootURL.path)"
+            availablePacks = []
+            highlightedPackIndex = 0
             return
         }
 
-        let folders = entries
+        let previousHighlightedURL: URL? = (highlightedPackIndex >= 0 && highlightedPackIndex < availablePacks.count)
+            ? availablePacks[highlightedPackIndex].folderURL
+            : loadedPackURL
+
+        let alphabeticalFolders = entries
             .filter {
                 (try? $0.resourceValues(
                     forKeys: [.isDirectoryKey]
@@ -1604,7 +3403,36 @@ class LiveStemBackend: ObservableObject {
                 ) == .orderedAscending
             }
 
-        availablePacks = folders.map { folder in
+        let orderURL = rootURL.appendingPathComponent("scaletta_order.json")
+        let savedOrder: [String] = {
+            guard let data = try? Data(contentsOf: orderURL),
+                  let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+                return []
+            }
+            return decoded
+        }()
+
+        let orderedFolders: [URL]
+        if savedOrder.isEmpty {
+            orderedFolders = alphabeticalFolders
+        } else {
+            var rankByName: [String: Int] = [:]
+            for (idx, name) in savedOrder.enumerated() where rankByName[name] == nil {
+                rankByName[name] = idx
+            }
+            orderedFolders = alphabeticalFolders.sorted { lhs, rhs in
+                let lRank = rankByName[lhs.lastPathComponent] ?? Int.max
+                let rRank = rankByName[rhs.lastPathComponent] ?? Int.max
+                if lRank != rRank {
+                    return lRank < rRank
+                }
+                return lhs.lastPathComponent.localizedStandardCompare(
+                    rhs.lastPathComponent
+                ) == .orderedAscending
+            }
+        }
+
+        availablePacks = orderedFolders.map { folder in
             let metaURL = folder.appendingPathComponent("metadata.json")
 
             if let data = try? Data(contentsOf: metaURL),
@@ -1630,7 +3458,1726 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
+        if let prevURL = previousHighlightedURL,
+           let matchedIndex = availablePacks.firstIndex(where: { $0.folderURL == prevURL }) {
+            highlightedPackIndex = matchedIndex
+        } else {
+            highlightedPackIndex = 0
+        }
+
         print("[STEMPACKS] Trovati \(availablePacks.count) pack in \(rootURL.path)")
+    }
+
+    private func persistSetlistOrder() {
+        guard let rootURL = resolveStemPacksDirectory() else { return }
+        let orderURL = rootURL.appendingPathComponent("scaletta_order.json")
+        let folderNames = availablePacks.map { $0.folderURL.lastPathComponent }
+
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted]
+            let data = try encoder.encode(folderNames)
+            try data.write(to: orderURL, options: .atomic)
+        } catch {
+            print("[STEMPACKS ORDER WARN] Impossibile salvare scaletta_order.json: \(error.localizedDescription)")
+        }
+    }
+
+    func movePack(from sourceIndex: Int, to destinationIndex: Int) {
+        guard sourceIndex >= 0 && sourceIndex < availablePacks.count,
+              destinationIndex >= 0 && destinationIndex < availablePacks.count,
+              sourceIndex != destinationIndex else {
+            return
+        }
+
+        let highlightedURL: URL? = (highlightedPackIndex >= 0 && highlightedPackIndex < availablePacks.count)
+            ? availablePacks[highlightedPackIndex].folderURL
+            : nil
+
+        let moved = availablePacks.remove(at: sourceIndex)
+        availablePacks.insert(moved, at: destinationIndex)
+
+        if let targetURL = highlightedURL,
+           let newIdx = availablePacks.firstIndex(where: { $0.folderURL == targetURL }) {
+            highlightedPackIndex = newIdx
+        }
+
+        persistSetlistOrder()
+    }
+
+    func movePackUp(at index: Int) {
+        guard index > 0 && index < availablePacks.count else { return }
+        movePack(from: index, to: index - 1)
+    }
+
+    func movePackDown(at index: Int) {
+        guard index >= 0 && index + 1 < availablePacks.count else { return }
+        movePack(from: index, to: index + 1)
+    }
+
+    func saveCurrentPackConfiguration() {
+        guard let folderURL = loadedPackURL else {
+            packSaveIsError = true
+            packSaveMessage = "Nessun pack caricato da salvare."
+            return
+        }
+
+        let packIndex = availablePacks.firstIndex { $0.folderURL == folderURL }
+        let existingMeta = packIndex.map { availablePacks[$0].metadata }
+
+        let channelSettings: [ChannelEQSettings] = channels.map { channel in
+            ChannelEQSettings(
+                gainDB: Float(channel.gainValue),
+                lowGainDB: Float(channel.lowValue),
+                midGainDB: Float(channel.midValue),
+                highGainDB: Float(channel.highValue),
+                trackShiftBeats: channel.trackShiftBeats,
+                isLooping: channel.isLooping,
+                isInsertActive: channel.isInsertActive,
+                aux1Send: channel.index < 6 ? channel.aux1Value : nil,
+                aux2Send: channel.index < 7 ? channel.aux2Value : nil
+            )
+        }
+
+        let channelInsertConfigs: [FXSlotConfiguration?] = channels.map { channel in
+            captureOptionalFXSlotConfiguration(
+                node: channel.insertFXNode,
+                pluginName: channel.insertPluginName
+            )
+        }
+
+        let masterConfig = captureOptionalFXSlotConfiguration(
+            node: masterFXNode,
+            pluginName: masterPluginName
+        )
+
+        let metadata = StemPackMetadata(
+            packName: existingMeta?.packName ?? loadedPackName,
+            bpm: activePackBPM,
+            isBPMVerified: true,
+            channelSettings: channelSettings,
+            aux1FX: captureFXSlotConfiguration(
+                aux: 1,
+                builtInType: aux1EffectType,
+                builtInNode: aux1FXNode,
+                customNode: aux1CustomFXNode,
+                pluginName: aux1PluginName
+            ),
+            aux2FX: captureFXSlotConfiguration(
+                aux: 2,
+                builtInType: aux2EffectType,
+                builtInNode: aux2FXNode,
+                customNode: aux2CustomFXNode,
+                pluginName: aux2PluginName
+            ),
+            padFX: nil,
+            channelInsertFX: channelInsertConfigs,
+            masterFX: masterConfig,
+            leadingTrimSeconds: activePackTrimSeconds > 0.0 ? activePackTrimSeconds : nil
+        )
+
+        let metaURL = folderURL.appendingPathComponent("metadata.json")
+
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(metadata)
+            try data.write(to: metaURL, options: .atomic)
+
+            if let idx = packIndex {
+                availablePacks[idx].metadata = metadata
+            }
+
+            packSaveIsError = false
+            packSaveMessage = "Config salvata per '\(metadata.packName)'"
+            print("[STEMPACKS] Configurazione salvata in \(metaURL.path)")
+        } catch {
+            packSaveIsError = true
+            packSaveMessage = "Errore salvataggio: \(error.localizedDescription)"
+            print("[STEMPACKS SAVE ERROR] \(error)")
+        }
+    }
+
+    private func refreshHasLoadedStemState() {
+        hasAnyLoadedStem = channels.prefix(6).contains { $0.currentFile != nil }
+    }
+
+    private func persistLeadingTrimForLoadedPack(_ trimSeconds: Double?) {
+        guard let folderURL = loadedPackURL else { return }
+
+        let packIndex = availablePacks.firstIndex { $0.folderURL == folderURL }
+        var metadata = packIndex.map { availablePacks[$0].metadata } ?? StemPackMetadata(
+            packName: loadedPackName,
+            bpm: activePackBPM,
+            channelSettings: []
+        )
+
+        metadata.leadingTrimSeconds = trimSeconds
+        let metaURL = folderURL.appendingPathComponent("metadata.json")
+
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(metadata)
+            try data.write(to: metaURL, options: .atomic)
+
+            if let idx = packIndex {
+                availablePacks[idx].metadata = metadata
+            }
+        } catch {
+            print("[STEMPACKS TRIM WARN] Impossibile salvare leadingTrimSeconds: \(error.localizedDescription)")
+        }
+    }
+
+    private func persistTrackShiftForLoadedPack(markBPMVerified: Bool = false) {
+        guard let folderURL = loadedPackURL else { return }
+
+        let packIndex = availablePacks.firstIndex { $0.folderURL == folderURL }
+        var metadata = packIndex.map { availablePacks[$0].metadata } ?? StemPackMetadata(
+            packName: loadedPackName,
+            bpm: activePackBPM,
+            channelSettings: []
+        )
+
+        metadata.bpm = activePackBPM
+        if markBPMVerified {
+            metadata.isBPMVerified = true
+        }
+
+        var updatedSettings = metadata.channelSettings
+        if updatedSettings.count < channels.count {
+            for i in updatedSettings.count..<channels.count {
+                let ch = channels[i]
+                updatedSettings.append(ChannelEQSettings(
+                    gainDB: Float(ch.gainValue),
+                    lowGainDB: Float(ch.lowValue),
+                    midGainDB: Float(ch.midValue),
+                    highGainDB: Float(ch.highValue),
+                    trackShiftBeats: ch.trackShiftBeats,
+                    isLooping: ch.isLooping,
+                    isInsertActive: ch.isInsertActive,
+                    aux1Send: ch.index < 6 ? ch.aux1Value : nil,
+                    aux2Send: ch.index < 7 ? ch.aux2Value : nil
+                ))
+            }
+        }
+
+        for i in 0..<channels.count {
+            updatedSettings[i].trackShiftBeats = channels[i].trackShiftBeats
+            updatedSettings[i].isLooping = channels[i].isLooping
+        }
+        metadata.channelSettings = updatedSettings
+
+        let metaURL = folderURL.appendingPathComponent("metadata.json")
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(metadata)
+            try data.write(to: metaURL, options: .atomic)
+
+            if let idx = packIndex {
+                availablePacks[idx].metadata = metadata
+            }
+        } catch {
+            print("[STEMPACKS SHIFT WARN] Impossibile salvare impostazioni canale: \(error.localizedDescription)")
+        }
+    }
+
+    private func resolveLiveTimelineSyncTarget(excluding excludedIndex: Int? = nil) -> (hostTime: UInt64, frame: AVAudioFramePosition)? {
+        guard isPlaying else { return nil }
+        let nowHostTime = mach_absolute_time()
+        let leadSeconds = 0.06
+        let targetHostTime = nowHostTime + AVAudioTime.hostTime(forSeconds: leadSeconds)
+
+        for i in 0..<min(6, channels.count) {
+            if let excludedIndex = excludedIndex, i == excludedIndex {
+                continue
+            }
+            if let targetFrame = channels[i].currentTimelineFrame(atHostTime: targetHostTime) {
+                return (targetHostTime, targetFrame)
+            }
+        }
+
+        if let excludedIndex = excludedIndex,
+           excludedIndex >= 0,
+           excludedIndex < channels.count,
+           let targetFrame = channels[excludedIndex].currentTimelineFrame(atHostTime: targetHostTime) {
+            return (targetHostTime, targetFrame)
+        }
+
+        return nil
+    }
+
+    private func activePausedTimelineFrame(excluding excludedIndex: Int? = nil) -> AVAudioFramePosition? {
+        for i in 0..<min(6, channels.count) {
+            if let excludedIndex = excludedIndex, i == excludedIndex {
+                continue
+            }
+            if let paused = channels[i].currentPausedFrame {
+                return paused
+            }
+        }
+
+        if let excludedIndex = excludedIndex,
+           excludedIndex >= 0,
+           excludedIndex < channels.count {
+            return channels[excludedIndex].currentPausedFrame
+        }
+
+        return nil
+    }
+
+    func shiftChannel(at index: Int, byBeats deltaBeats: Int) {
+        guard index >= 0 && index < min(6, channels.count), deltaBeats != 0 else { return }
+        let channel = channels[index]
+        let newBeats = channel.trackShiftBeats + deltaBeats
+        let syncTarget = resolveLiveTimelineSyncTarget(excluding: index)
+        let fallbackPaused = syncTarget == nil ? activePausedTimelineFrame(excluding: index) : nil
+
+        channel.applyTrackShiftChange(
+            beats: newBeats,
+            bpm: activePackBPM,
+            syncTargetHostTime: syncTarget?.hostTime,
+            targetTimelineFrame: syncTarget?.frame,
+            fallbackPausedFrame: fallbackPaused
+        )
+
+        persistTrackShiftForLoadedPack()
+        let formatted = newBeats > 0 ? "+\(newBeats)/4" : (newBeats < 0 ? "\(newBeats)/4" : "0")
+        print("[TRACK SHIFT] CH \(index + 1): \(formatted) (BPM \(String(format: "%.2f", activePackBPM)))")
+    }
+
+    func resetChannelShift(at index: Int) {
+        guard index >= 0 && index < min(6, channels.count) else { return }
+        let channel = channels[index]
+        guard channel.trackShiftBeats != 0 else { return }
+        let syncTarget = resolveLiveTimelineSyncTarget(excluding: index)
+        let fallbackPaused = syncTarget == nil ? activePausedTimelineFrame(excluding: index) : nil
+
+        channel.applyTrackShiftChange(
+            beats: 0,
+            bpm: activePackBPM,
+            syncTargetHostTime: syncTarget?.hostTime,
+            targetTimelineFrame: syncTarget?.frame,
+            fallbackPausedFrame: fallbackPaused
+        )
+
+        persistTrackShiftForLoadedPack()
+        print("[TRACK SHIFT] CH \(index + 1): reset a 0")
+    }
+
+    func setChannelLooping(at index: Int, isLooping: Bool) {
+        guard index >= 0 && index < min(6, channels.count) else { return }
+        let channel = channels[index]
+        guard channel.isLooping != isLooping else { return }
+
+        let syncTarget = resolveLiveTimelineSyncTarget(excluding: index)
+        let fallbackPaused = syncTarget == nil ? activePausedTimelineFrame(excluding: index) : nil
+
+        channel.applyLoopChange(
+            isLooping: isLooping,
+            syncTargetHostTime: syncTarget?.hostTime,
+            targetTimelineFrame: syncTarget?.frame,
+            fallbackPausedFrame: fallbackPaused
+        )
+
+        persistTrackShiftForLoadedPack()
+        print("[LOOP] CH \(index + 1): \(isLooping ? "ON" : "OFF")")
+    }
+
+    func toggleChannelLoop(at index: Int) {
+        guard index >= 0 && index < min(6, channels.count) else { return }
+        setChannelLooping(at: index, isLooping: !channels[index].isLooping)
+    }
+
+    func updateActivePackBPM(
+        _ newBPM: Double,
+        markVerified: Bool = true,
+        persistImmediately: Bool = true
+    ) {
+        let roundedBPM = (newBPM * 100.0).rounded() / 100.0
+        let clampedBPM = max(30.0, min(280.0, roundedBPM))
+        guard abs(clampedBPM - activePackBPM) >= 0.005 else {
+            if markVerified, let folderURL = loadedPackURL,
+               let idx = availablePacks.firstIndex(where: { $0.folderURL == folderURL }),
+               availablePacks[idx].metadata.isBPMVerified != true {
+                availablePacks[idx].metadata.isBPMVerified = true
+                if persistImmediately {
+                    persistTrackShiftForLoadedPack(markBPMVerified: true)
+                }
+            }
+            return
+        }
+        activePackBPM = clampedBPM
+
+        if let folderURL = loadedPackURL,
+           let idx = availablePacks.firstIndex(where: { $0.folderURL == folderURL }) {
+            availablePacks[idx].metadata.bpm = clampedBPM
+            if markVerified {
+                availablePacks[idx].metadata.isBPMVerified = true
+            }
+        }
+
+        let syncTarget = resolveLiveTimelineSyncTarget()
+        let fallbackPaused = syncTarget == nil ? activePausedTimelineFrame() : nil
+        for i in 0..<channels.count {
+            let ch = channels[i]
+            if i < 6 && ch.trackShiftBeats != 0 {
+                ch.applyTrackShiftChange(
+                    beats: ch.trackShiftBeats,
+                    bpm: clampedBPM,
+                    syncTargetHostTime: syncTarget?.hostTime,
+                    targetTimelineFrame: syncTarget?.frame,
+                    fallbackPausedFrame: fallbackPaused
+                )
+            } else {
+                ch.configureTrackShift(beats: ch.trackShiftBeats, bpm: clampedBPM)
+            }
+        }
+
+        bpmPersistWorkItem?.cancel()
+        if persistImmediately {
+            persistTrackShiftForLoadedPack(markBPMVerified: markVerified)
+        } else {
+            let targetPackURL = loadedPackURL
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, self.loadedPackURL == targetPackURL else { return }
+                self.persistTrackShiftForLoadedPack(markBPMVerified: markVerified)
+            }
+            bpmPersistWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+        }
+    }
+
+    func tapBPMTempo(atHostTime hostTime: UInt64 = HostTimeClock.nowTicks()) {
+        if let last = bpmTapTimestamps.last {
+            let elapsedSec = HostTimeClock.nanoseconds(from: last, to: hostTime) / 1_000_000_000.0
+            if elapsedSec > 2.2 || elapsedSec < 0 {
+                bpmTapTimestamps = [hostTime]
+                return
+            }
+            if elapsedSec < 0.15 {
+                return
+            }
+        }
+
+        bpmTapTimestamps.append(hostTime)
+        if bpmTapTimestamps.count > 6 {
+            bpmTapTimestamps.removeFirst(bpmTapTimestamps.count - 6)
+        }
+
+        guard bpmTapTimestamps.count >= 2,
+              let first = bpmTapTimestamps.first,
+              let last = bpmTapTimestamps.last else {
+            return
+        }
+
+        let totalSpanSec = HostTimeClock.nanoseconds(from: first, to: last) / 1_000_000_000.0
+        guard totalSpanSec > 0 else { return }
+        let avgBeatSec = totalSpanSec / Double(bpmTapTimestamps.count - 1)
+        let rawBPM = 60.0 / avgBeatSec
+        let rounded = (rawBPM * 10.0).rounded() / 10.0
+        updateActivePackBPM(rounded, markVerified: true, persistImmediately: false)
+        print("[BPM TAP N107] \(String(format: "%.1f", rounded)) BPM")
+    }
+
+    func recomputeActivePackBPMFromAudio() {
+        let buffers = channels.prefix(6).compactMap { $0.loadedPCMBuffer }
+        guard !buffers.isEmpty else { return }
+        let targetPackURL = loadedPackURL
+        let expectedGen = packLoadGeneration
+
+        packDecodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            let detected = Self.detectBPMFromAudioBuffers(buffers)
+            DispatchQueue.main.async {
+                guard self.packLoadGeneration == expectedGen,
+                      self.loadedPackURL == targetPackURL else {
+                    return
+                }
+                if let detected = detected {
+                    self.bpmTapTimestamps.removeAll()
+                    self.updateActivePackBPM(detected, markVerified: true, persistImmediately: true)
+                    self.packSaveIsError = false
+                    self.packSaveMessage = String(format: "BPM rilevato: %.1f", detected)
+                    print("[BPM AUTO] Rilevato BPM audio: \(String(format: "%.2f", detected))")
+                } else {
+                    self.packSaveIsError = true
+                    self.packSaveMessage = "Impossibile rilevare BPM ritmico dall'audio."
+                }
+            }
+        }
+    }
+
+    private static func detectBPMFromAudioBuffers(_ buffers: [AVAudioPCMBuffer]) -> Double? {
+        let validBuffers = buffers.filter { $0.frameLength > 0 && $0.floatChannelData != nil }
+        guard !validBuffers.isEmpty else { return nil }
+
+        let sampleRate = validBuffers.first?.format.sampleRate ?? 44100.0
+        guard sampleRate >= 8000.0 else { return nil }
+
+        var globalStartFrame = Int.max
+        var globalEndFrame = 0
+
+        for buf in validBuffers {
+            guard let data = buf.floatChannelData else { continue }
+            let total = Int(buf.frameLength)
+            let chCount = Int(buf.format.channelCount)
+            guard total > 0, chCount > 0 else { continue }
+
+            let scanBlock = 256
+            var firstActive: Int?
+            var idx = 0
+            while idx < total {
+                let end = min(total, idx + scanBlock)
+                var hit = false
+                for ch in 0..<chCount {
+                    let ptr = data[ch]
+                    var p = idx
+                    while p < end {
+                        if abs(ptr[p]) >= 0.004 {
+                            hit = true
+                            break
+                        }
+                        p += 8
+                    }
+                    if hit { break }
+                }
+                if hit {
+                    firstActive = idx
+                    break
+                }
+                idx += scanBlock
+            }
+
+            guard let startIdx = firstActive else { continue }
+            var lastActive = startIdx
+            var backIdx = ((total - 1) / scanBlock) * scanBlock
+            while backIdx >= startIdx {
+                let end = min(total, backIdx + scanBlock)
+                var hit = false
+                for ch in 0..<chCount {
+                    let ptr = data[ch]
+                    var p = backIdx
+                    while p < end {
+                        if abs(ptr[p]) >= 0.004 {
+                            hit = true
+                            break
+                        }
+                        p += 8
+                    }
+                    if hit { break }
+                }
+                if hit {
+                    lastActive = end
+                    break
+                }
+                backIdx -= scanBlock
+            }
+
+            globalStartFrame = min(globalStartFrame, startIdx)
+            globalEndFrame = max(globalEndFrame, lastActive)
+        }
+
+        guard globalStartFrame < globalEndFrame else { return nil }
+
+        let maxWindowFrames = Int(sampleRate * 90.0)
+        let analysisStart = globalStartFrame
+        let rawSpan = globalEndFrame - analysisStart
+        let analysisLength = min(rawSpan, maxWindowFrames)
+        let hop = 256
+        let numFrames = analysisLength / hop
+        let frameRate = sampleRate / Double(hop)
+
+        guard numFrames >= Int(frameRate * 6.0) else { return nil }
+
+        let lpAlpha = Float(1.0 - exp(-2.0 * Double.pi * 180.0 / sampleRate))
+        let meanWindowRadius = max(4, Int((0.145 * frameRate).rounded()))
+        let minCorrLag = max(1, Int(floor(frameRate * 60.0 / 185.0)))
+        let maxCorrLag = min(numFrames / 2, Int(ceil(frameRate * 60.0 / 55.0)))
+
+        var compositeOnset = [Float](repeating: 0.0, count: numFrames)
+        var contributingStems = 0
+
+        for buf in validBuffers {
+            guard let data = buf.floatChannelData else { continue }
+            let bufLen = Int(buf.frameLength)
+            let chCount = Int(buf.format.channelCount)
+            guard chCount > 0, bufLen > analysisStart + hop else { continue }
+
+            let availableFrames = min(numFrames, (bufLen - analysisStart) / hop)
+            guard availableFrames >= Int(frameRate * 4.0) else { continue }
+
+            let ch0 = data[0]
+            let ch1 = chCount > 1 ? data[1] : data[0]
+            let isStereo = chCount > 1
+
+            var lowEnergy = [Float](repeating: 0.0, count: availableFrames)
+            var highEnergy = [Float](repeating: 0.0, count: availableFrames)
+            var lpState: Float = 0.0
+            var maxLow: Float = 0.0
+            var maxHigh: Float = 0.0
+
+            for k in 0..<availableFrames {
+                let base = analysisStart + k * hop
+                var sumLowSq: Float = 0.0
+                var sumHighSq: Float = 0.0
+                for j in 0..<hop {
+                    let s = isStereo ? 0.5 * (ch0[base + j] + ch1[base + j]) : ch0[base + j]
+                    lpState += lpAlpha * (s - lpState)
+                    let hp = s - lpState
+                    sumLowSq += lpState * lpState
+                    sumHighSq += hp * hp
+                }
+                let lRms = sqrtf(sumLowSq / Float(hop))
+                let hRms = sqrtf(sumHighSq / Float(hop))
+                lowEnergy[k] = lRms
+                highEnergy[k] = hRms
+                if lRms > maxLow { maxLow = lRms }
+                if hRms > maxHigh { maxHigh = hRms }
+            }
+
+            guard maxLow >= 1e-4 || maxHigh >= 1e-4 else { continue }
+            let lowScale: Float = maxLow > 1e-5 ? (50.0 / maxLow) : 0.0
+            let highScale: Float = maxHigh > 1e-5 ? (50.0 / maxHigh) : 0.0
+
+            var rawFlux = [Float](repeating: 0.0, count: availableFrames)
+            var prevLogLow = log1pf(lowEnergy[0] * lowScale)
+            var prevLogHigh = log1pf(highEnergy[0] * highScale)
+
+            for k in 1..<availableFrames {
+                let curLow = log1pf(lowEnergy[k] * lowScale)
+                let curHigh = log1pf(highEnergy[k] * highScale)
+                let dLow = max(0.0, curLow - prevLogLow)
+                let dHigh = max(0.0, curHigh - prevLogHigh)
+                rawFlux[k] = dLow * 1.15 + dHigh * 0.85
+                prevLogLow = curLow
+                prevLogHigh = curHigh
+            }
+
+            var prefix = [Double](repeating: 0.0, count: availableFrames + 1)
+            for k in 0..<availableFrames {
+                prefix[k + 1] = prefix[k] + Double(rawFlux[k])
+            }
+
+            var stemOnset = [Float](repeating: 0.0, count: availableFrames)
+            var sumOnset: Double = 0.0
+            var sumOnsetSq: Double = 0.0
+            for k in 0..<availableFrames {
+                let lo = max(0, k - meanWindowRadius)
+                let hi = min(availableFrames - 1, k + meanWindowRadius)
+                let count = Double(hi - lo + 1)
+                let localMean = Float((prefix[hi + 1] - prefix[lo]) / count)
+                let val = max(0.0, rawFlux[k] - localMean * 1.05)
+                stemOnset[k] = val
+                sumOnset += Double(val)
+                sumOnsetSq += Double(val) * Double(val)
+            }
+
+            guard sumOnsetSq > 1e-6 else { continue }
+
+            var peakCorr: Double = 0.0
+            if minCorrLag < maxCorrLag {
+                let meanStem = Float(sumOnset / Double(availableFrames))
+                var centered = [Float](repeating: 0.0, count: availableFrames)
+                for k in 0..<availableFrames {
+                    centered[k] = stemOnset[k] - meanStem
+                }
+                var centeredEnergy: Float = 0.0
+                centered.withUnsafeBufferPointer { ptr in
+                    if let base = ptr.baseAddress {
+                        vDSP_svesq(base, 1, &centeredEnergy, vDSP_Length(availableFrames))
+                    }
+                }
+                if centeredEnergy > 1e-6 {
+                    let normDenom = Double(centeredEnergy) / Double(availableFrames)
+                    centered.withUnsafeBufferPointer { ptr in
+                        guard let base = ptr.baseAddress else { return }
+                        for lag in minCorrLag...maxCorrLag {
+                            let overlap = availableFrames - lag
+                            guard overlap > 16 else { break }
+                            var dot: Float = 0.0
+                            vDSP_dotpr(base, 1, base.advanced(by: lag), 1, &dot, vDSP_Length(overlap))
+                            let r = Double(dot) / (Double(overlap) * normDenom)
+                            if r > peakCorr { peakCorr = r }
+                        }
+                    }
+                }
+            }
+
+            let rmsOnset = sqrt(sumOnsetSq / Double(availableFrames))
+            let meanOnset = sumOnset / Double(availableFrames)
+            let crest = meanOnset > 1e-7 ? (rmsOnset / meanOnset) : 1.0
+            let weight = Float(max(0.05, max(0.0, peakCorr) * max(0.0, peakCorr) * min(8.0, crest)))
+            let invNorm = 1.0 / Float(sqrt(sumOnsetSq))
+
+            for k in 0..<availableFrames {
+                compositeOnset[k] += (stemOnset[k] * invNorm) * weight
+            }
+            contributingStems += 1
+        }
+
+        guard contributingStems > 0 else { return nil }
+
+        var compSum: Double = 0.0
+        for v in compositeOnset { compSum += Double(v) }
+        let compMean = Float(compSum / Double(numFrames))
+        var centeredComp = [Float](repeating: 0.0, count: numFrames)
+        for k in 0..<numFrames {
+            centeredComp[k] = compositeOnset[k] - compMean
+        }
+
+        var compEnergy: Float = 0.0
+        centeredComp.withUnsafeBufferPointer { ptr in
+            if let base = ptr.baseAddress {
+                vDSP_svesq(base, 1, &compEnergy, vDSP_Length(numFrames))
+            }
+        }
+        guard compEnergy > 1e-6 else { return nil }
+
+        let maxSearchLag = min(numFrames - 32, Int(ceil(frameRate * 60.0 / 55.0 * 4.0)) + 2)
+        guard maxSearchLag > 10 else { return nil }
+
+        var corr = [Double](repeating: 0.0, count: maxSearchLag + 1)
+        let compVariance = Double(compEnergy) / Double(numFrames)
+        centeredComp.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            for lag in 1...maxSearchLag {
+                let overlap = numFrames - lag
+                guard overlap > 16 else { break }
+                var dot: Float = 0.0
+                vDSP_dotpr(base, 1, base.advanced(by: lag), 1, &dot, vDSP_Length(overlap))
+                corr[lag] = Double(dot) / (Double(overlap) * compVariance)
+            }
+        }
+
+        func interpCorr(_ lagFloat: Double) -> Double {
+            guard lagFloat >= 1.0 && lagFloat < Double(maxSearchLag) else { return 0.0 }
+            let lo = Int(floor(lagFloat))
+            let hi = min(maxSearchLag, lo + 1)
+            let frac = lagFloat - Double(lo)
+            return corr[lo] * (1.0 - frac) + corr[hi] * frac
+        }
+
+        var bestCoarseBPM = 120.0
+        var bestCoarseScore = -Double.infinity
+        var bpm = 55.0
+        while bpm <= 185.0001 {
+            let lag = frameRate * 60.0 / bpm
+            let r1 = max(0.0, interpCorr(lag))
+            let r2 = max(0.0, interpCorr(lag * 2.0))
+            let r4 = max(0.0, interpCorr(lag * 4.0))
+            let rHalf = max(0.0, interpCorr(lag * 0.5))
+
+            let rawComb = 1.00 * r1 + 0.70 * r2 + 0.45 * r4 + 0.25 * rHalf
+            let tempoLogDist = log2(bpm / 115.0) / 0.55
+            let prior = 0.88 + 0.12 * exp(-0.5 * tempoLogDist * tempoLogDist)
+            let score = rawComb * prior
+
+            if score > bestCoarseScore {
+                bestCoarseScore = score
+                bestCoarseBPM = bpm
+            }
+            bpm += 0.25
+        }
+
+        guard bestCoarseScore > 0.04 else { return nil }
+
+        func phaseAlignmentScore(for candidateBPM: Double) -> Double {
+            let periodFrames = frameRate * 60.0 / candidateBPM
+            guard periodFrames >= 4.0 else { return 0.0 }
+            let binCount = 24
+            var bins = [Double](repeating: 0.0, count: binCount)
+            var counts = [Double](repeating: 0.0, count: binCount)
+
+            for k in 0..<numFrames {
+                let phase = fmod(Double(k), periodFrames) / periodFrames
+                let bin = min(binCount - 1, max(0, Int(phase * Double(binCount))))
+                bins[bin] += Double(compositeOnset[k])
+                counts[bin] += 1.0
+            }
+
+            var avgBins = [Double](repeating: 0.0, count: binCount)
+            for b in 0..<binCount {
+                avgBins[b] = counts[b] > 0 ? (bins[b] / counts[b]) : 0.0
+            }
+
+            var smoothed = [Double](repeating: 0.0, count: binCount)
+            var totalSmoothed: Double = 0.0
+            for b in 0..<binCount {
+                let prev = avgBins[(b - 1 + binCount) % binCount]
+                let cur = avgBins[b]
+                let next = avgBins[(b + 1) % binCount]
+                let s = 0.25 * prev + 0.50 * cur + 0.25 * next
+                smoothed[b] = s
+                totalSmoothed += s
+            }
+            guard totalSmoothed > 1e-9 else { return 0.0 }
+
+            var sqSum: Double = 0.0
+            for s in smoothed {
+                let norm = s / totalSmoothed
+                sqSum += norm * norm
+            }
+            return sqSum
+        }
+
+        var bestFineBPM = bestCoarseBPM
+        var bestFineScore = -Double.infinity
+        let scanLow = max(50.0, bestCoarseBPM - 2.0)
+        let scanHigh = min(195.0, bestCoarseBPM + 2.0)
+        var fBPM = scanLow
+        while fBPM <= scanHigh + 0.0001 {
+            let pScore = phaseAlignmentScore(for: fBPM)
+            if pScore > bestFineScore {
+                bestFineScore = pScore
+                bestFineBPM = fBPM
+            }
+            fBPM += 0.02
+        }
+
+        let nearestInt = bestFineBPM.rounded()
+        if abs(bestFineBPM - nearestInt) <= 0.15 {
+            let intScore = phaseAlignmentScore(for: nearestInt)
+            if intScore >= bestFineScore * 0.96 {
+                return nearestInt
+            }
+        }
+
+        return (bestFineBPM * 10.0).rounded() / 10.0
+    }
+
+    private static func extractBPMFromName(_ text: String) -> Double? {
+        let patterns = [
+            #"(?i)(?:^|[^0-9.])(\d{2,3}(?:[.,]\d{1,2})?)\s*bpm(?:\b|$)"#,
+            #"(?i)\bbpm[\s_-]*(\d{2,3}(?:[.,]\d{1,2})?)(?:[^0-9.]|$)"#
+        ]
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            if let match = regex.firstMatch(in: text, options: [], range: fullRange),
+               match.numberOfRanges > 1 {
+                let capRange = match.range(at: 1)
+                guard capRange.location != NSNotFound else { continue }
+                let raw = nsText.substring(with: capRange).replacingOccurrences(of: ",", with: ".")
+                if let val = Double(raw), val >= 40.0 && val <= 240.0 {
+                    return (val * 100.0).rounded() / 100.0
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractBPMFromWAVAcidChunk(url: URL) -> Double? {
+        guard url.pathExtension.lowercased() == "wav",
+              let fileSizeNum = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              fileSizeNum >= 44 else {
+            return nil
+        }
+        let fileSize = UInt64(fileSizeNum)
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { handle.closeFile() }
+
+        let header = handle.readData(ofLength: 12)
+        guard header.count == 12,
+              String(data: header.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+              String(data: header.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
+            return nil
+        }
+
+        var offset: UInt64 = 12
+        var chunkCount = 0
+        while offset + 8 <= fileSize && chunkCount < 128 {
+            chunkCount += 1
+            handle.seek(toFileOffset: offset)
+            let chunkHeader = handle.readData(ofLength: 8)
+            guard chunkHeader.count == 8 else { break }
+
+            let chunkID = String(data: chunkHeader.subdata(in: 0..<4), encoding: .ascii) ?? ""
+            let rawSize: UInt32 = chunkHeader.subdata(in: 4..<8).withUnsafeBytes { buf in
+                guard let base = buf.baseAddress else { return 0 }
+                var val: UInt32 = 0
+                memcpy(&val, base, 4)
+                return UInt32(littleEndian: val)
+            }
+            let dataOffset = offset + 8
+            let chunkSize = UInt64(rawSize)
+            if dataOffset + chunkSize > fileSize { break }
+
+            if chunkID == "acid" && chunkSize >= 24 {
+                let acidData = handle.readData(ofLength: 24)
+                if acidData.count == 24 {
+                    let tempoBits: UInt32 = acidData.subdata(in: 20..<24).withUnsafeBytes { buf in
+                        guard let base = buf.baseAddress else { return 0 }
+                        var val: UInt32 = 0
+                        memcpy(&val, base, 4)
+                        return UInt32(littleEndian: val)
+                    }
+                    let tempo = Double(Float(bitPattern: tempoBits))
+                    if tempo.isFinite && tempo >= 40.0 && tempo <= 240.0 {
+                        return (tempo * 100.0).rounded() / 100.0
+                    }
+                }
+            }
+
+            let paddedSize = chunkSize + (chunkSize & 1)
+            offset = dataOffset + paddedSize
+        }
+        return nil
+    }
+
+    private static func extractBPMFromAssetMetadata(url: URL) -> Double? {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        let items = asset.commonMetadata + asset.metadata
+        for item in items {
+            let keyString = [
+                item.commonKey?.rawValue,
+                item.identifier?.rawValue,
+                item.key as? String
+            ]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: " ")
+
+            guard keyString.contains("bpm") || keyString.contains("tbpm") || keyString.contains("tmpo") || keyString.contains("tempo") else {
+                continue
+            }
+
+            if let num = item.numberValue?.doubleValue, num >= 40.0 && num <= 240.0 {
+                return (num * 100.0).rounded() / 100.0
+            }
+            if let str = item.stringValue {
+                let cleaned = str.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+                if let val = Double(cleaned), val >= 40.0 && val <= 240.0 {
+                    return (val * 100.0).rounded() / 100.0
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func detectBPMForPack(folderURL: URL, audioFiles: [URL]) -> Double? {
+        if let folderBPM = extractBPMFromName(folderURL.lastPathComponent) {
+            return folderBPM
+        }
+        for fileURL in audioFiles.prefix(6) {
+            if let nameBPM = extractBPMFromName(fileURL.deletingPathExtension().lastPathComponent) {
+                return nameBPM
+            }
+        }
+        for fileURL in audioFiles.prefix(6) {
+            if let acidBPM = extractBPMFromWAVAcidChunk(url: fileURL) {
+                return acidBPM
+            }
+            if let metaBPM = extractBPMFromAssetMetadata(url: fileURL) {
+                return metaBPM
+            }
+        }
+        return nil
+    }
+
+    func trimLoadedPackLeadingSilence(preRollSeconds: Double = 0.5) {
+        let stemCount = min(6, channels.count)
+        guard stemCount > 0 else { return }
+
+        var earliest: (channelIndex: Int, frame: AVAudioFramePosition, sampleRate: Double, seconds: Double)?
+
+        for i in 0..<stemCount {
+            let channel = channels[i]
+            guard channel.currentFile != nil,
+                  let hit = channel.firstNonSilentFrame() else {
+                continue
+            }
+            let sr = hit.sampleRate > 0 ? hit.sampleRate : stereoFormat.sampleRate
+            let seconds = Double(hit.frame) / sr
+            if earliest == nil || seconds < earliest!.seconds {
+                earliest = (channelIndex: i, frame: hit.frame, sampleRate: sr, seconds: seconds)
+            }
+        }
+
+        guard let firstHit = earliest else {
+            packSaveIsError = true
+            packSaveMessage = "Nessun segnale audio rilevato oltre la soglia di silenzio."
+            return
+        }
+
+        let rawTrimSeconds = max(0.0, firstHit.seconds - preRollSeconds)
+        let alignedFrame = rawTrimSeconds >= 0.01
+            ? max(0, AVAudioFramePosition((rawTrimSeconds * firstHit.sampleRate).rounded()))
+            : 0
+        let targetTrimSeconds = alignedFrame > 0
+            ? Double(alignedFrame) / firstHit.sampleRate
+            : 0.0
+
+        let wasPlaying = isPlaying
+        if wasPlaying {
+            stopAll()
+        }
+
+        for i in 0..<stemCount {
+            channels[i].setTrimStartSeconds(targetTrimSeconds)
+        }
+
+        activePackTrimSeconds = targetTrimSeconds
+        persistLeadingTrimForLoadedPack(targetTrimSeconds > 0.0 ? targetTrimSeconds : nil)
+
+        packSaveIsError = false
+        if targetTrimSeconds == 0.0 {
+            packSaveMessage = String(
+                format: "Nessun silenzio iniziale da tagliare (CH%d parte a %.2fs).",
+                firstHit.channelIndex + 1,
+                firstHit.seconds
+            )
+        } else {
+            packSaveMessage = String(
+                format: "Trim inizio a %.2fs (primo segnale CH%d a %.2fs).",
+                targetTrimSeconds,
+                firstHit.channelIndex + 1,
+                firstHit.seconds
+            )
+        }
+
+        print("[STEMPACKS TRIM] \(packSaveMessage ?? "")")
+
+        if wasPlaying {
+            playAll()
+        }
+    }
+
+    func resetPackLeadingTrim() {
+        let stemCount = min(6, channels.count)
+        guard stemCount > 0 else { return }
+
+        let wasPlaying = isPlaying
+        if wasPlaying {
+            stopAll()
+        }
+
+        for i in 0..<stemCount {
+            channels[i].setTrimStartSeconds(0.0)
+        }
+
+        activePackTrimSeconds = 0.0
+        persistLeadingTrimForLoadedPack(nil)
+        packSaveIsError = false
+        packSaveMessage = "Trim inizio azzerato (0.00s)."
+        print("[STEMPACKS TRIM] \(packSaveMessage ?? "")")
+
+        if wasPlaying {
+            playAll()
+        }
+    }
+
+    private func readLiveStateDictionary(for audioUnit: AVAudioUnit) -> [String: Any]? {
+        var classInfoRef: Unmanaged<CFDictionary>?
+        var dataSize = UInt32(MemoryLayout<Unmanaged<CFDictionary>?>.size)
+        let status = AudioUnitGetProperty(
+            audioUnit.audioUnit,
+            kAudioUnitProperty_ClassInfo,
+            kAudioUnitScope_Global,
+            0,
+            &classInfoRef,
+            &dataSize
+        )
+        if status == noErr,
+           let cfDict = classInfoRef?.takeRetainedValue(),
+           let dict = (cfDict as NSDictionary) as? [String: Any],
+           !dict.isEmpty {
+            return dict
+        }
+
+        return audioUnit.auAudioUnit.fullStateForDocument ?? audioUnit.auAudioUnit.fullState
+    }
+
+    private func encodeFullState(for audioUnit: AVAudioUnit) -> Data? {
+        guard let stateDict = readLiveStateDictionary(for: audioUnit) else {
+            print("[FX STATE WARN] Nessuno stato disponibile per '\(audioUnit.name)'")
+            return nil
+        }
+
+        do {
+            return try PropertyListSerialization.data(
+                fromPropertyList: stateDict,
+                format: .binary,
+                options: 0
+            )
+        } catch {
+            print("[FX STATE ERROR] Impossibile serializzare stato plugin '\(audioUnit.name)': \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func applyFullState(_ data: Data?, to audioUnit: AVAudioUnit) {
+        guard let data = data else { return }
+
+        do {
+            let plist = try PropertyListSerialization.propertyList(
+                from: data,
+                options: [],
+                format: nil
+            )
+
+            if let stateDict = plist as? [String: Any] {
+                audioUnit.auAudioUnit.fullStateForDocument = stateDict
+                audioUnit.reset()
+            } else {
+                print("[FX STATE ERROR] Stato plugin '\(audioUnit.name)' non è un dizionario valido.")
+            }
+        } catch {
+            print("[FX STATE ERROR] Impossibile ripristinare stato plugin '\(audioUnit.name)': \(error.localizedDescription)")
+        }
+    }
+
+    private func parseNumericDisplayValue(from text: String) -> Float? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var token = ""
+        var started = false
+        for ch in trimmed {
+            if ch.isNumber || ch == "." || ch == "," || (ch == "-" && !started) {
+                token.append(ch == "," ? "." : ch)
+                started = true
+            } else if started {
+                break
+            }
+        }
+        guard !token.isEmpty, let val = Float(token), val.isFinite else {
+            return nil
+        }
+        return val
+    }
+
+    private func resolveParameterValue(
+        _ param: AUParameter,
+        targetDisplayValue: Float
+    ) -> Float {
+        let minVal = param.minValue
+        let maxVal = param.maxValue
+        guard maxVal > minVal else { return minVal }
+
+        if targetDisplayValue >= minVal && targetDisplayValue <= maxVal {
+            let text = formattedDisplayValue(for: param, at: targetDisplayValue)
+            if let parsed = parseNumericDisplayValue(from: text),
+               abs(parsed - targetDisplayValue) <= max(0.05, abs(targetDisplayValue) * 0.05) {
+                return targetDisplayValue
+            }
+        }
+
+        let minText = formattedDisplayValue(for: param, at: minVal)
+        let maxText = formattedDisplayValue(for: param, at: maxVal)
+        let span = maxVal - minVal
+
+        var loVal = minVal
+        var loDisp = parseNumericDisplayValue(from: minText)
+        if loDisp == nil {
+            for frac in [Float(0.005), 0.01, 0.02, 0.05, 0.1, 0.25, 0.5] {
+                let probe = minVal + frac * span
+                if let parsed = parseNumericDisplayValue(from: formattedDisplayValue(for: param, at: probe)) {
+                    loVal = probe
+                    loDisp = parsed
+                    break
+                }
+            }
+        }
+
+        var hiVal = maxVal
+        var hiDisp = parseNumericDisplayValue(from: maxText)
+        if hiDisp == nil {
+            for frac in [Float(0.995), 0.99, 0.98, 0.95, 0.9, 0.75, 0.5] {
+                let probe = minVal + frac * span
+                if let parsed = parseNumericDisplayValue(from: formattedDisplayValue(for: param, at: probe)) {
+                    hiVal = probe
+                    hiDisp = parsed
+                    break
+                }
+            }
+        }
+
+        if let minDisp = loDisp,
+           let maxDisp = hiDisp,
+           maxDisp != minDisp {
+            let lowDisp = min(minDisp, maxDisp)
+            let highDisp = max(minDisp, maxDisp)
+
+            if highDisp <= 1.05 && lowDisp >= 0.0 && targetDisplayValue > 1.0 && targetDisplayValue <= 100.0 {
+                return minVal + (targetDisplayValue / 100.0) * span
+            }
+
+            if targetDisplayValue >= lowDisp - 0.05 && targetDisplayValue <= highDisp + 0.05 {
+                let ascending = maxDisp > minDisp
+                var lo = loVal
+                var hi = hiVal
+                for _ in 0..<24 {
+                    let mid = 0.5 * (lo + hi)
+                    let midText = formattedDisplayValue(for: param, at: mid)
+                    guard let midDisp = parseNumericDisplayValue(from: midText) else {
+                        break
+                    }
+                    if (ascending && midDisp < targetDisplayValue) || (!ascending && midDisp > targetDisplayValue) {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                return 0.5 * (lo + hi)
+            }
+        }
+
+        return min(maxVal, max(minVal, targetDisplayValue))
+    }
+
+    private func applyMetaFlangerCustomDefaults(to plugin: AVAudioUnit) {
+        guard let tree = plugin.auAudioUnit.parameterTree else { return }
+
+        for param in tree.allParameters {
+            let name = param.displayName.lowercased()
+            let ident = param.identifier.lowercased()
+            let combined = "\(name) \(ident)"
+            guard !combined.contains("bypass") else { continue }
+
+            if combined.contains("mix") {
+                param.setValue(resolveParameterValue(param, targetDisplayValue: 60.0), originator: nil)
+            } else if (name == "gain" || ident == "gain" || name == "out" || ident == "out" || name == "output" || ident == "output" || combined.contains("out gain") || combined.contains("output gain") || combined.contains("out level") || combined.contains("output level")) && !combined.contains("input") && !combined.contains("feedback") && !combined.contains("delay") {
+                param.setValue(resolveParameterValue(param, targetDisplayValue: -1.5), originator: nil)
+            } else if combined.contains("stereo") && !combined.contains("mono") {
+                param.setValue(resolveParameterValue(param, targetDisplayValue: 40.0), originator: nil)
+            } else if combined.contains("depth") {
+                param.setValue(resolveParameterValue(param, targetDisplayValue: 30.0), originator: nil)
+            } else if name == "rate" || ident == "rate" || (combined.contains("rate") && !combined.contains("sync") && !combined.contains("sample")) {
+                param.setValue(resolveParameterValue(param, targetDisplayValue: 0.20), originator: nil)
+            } else if combined.contains("wave") {
+                if let strings = param.valueStrings,
+                   let idx = strings.firstIndex(where: { $0.lowercased().contains("sin") }) {
+                    let count = max(1, strings.count - 1)
+                    let span = param.maxValue - param.minValue
+                    let target: Float = (span > 0 && abs(span - Float(count)) > 0.1)
+                        ? (param.minValue + (Float(idx) / Float(count)) * span)
+                        : (param.minValue + Float(idx))
+                    param.setValue(target, originator: nil)
+                } else {
+                    let minInt = Int(param.minValue.rounded(.down))
+                    let maxInt = Int(param.maxValue.rounded(.up))
+                    if maxInt >= minInt && (maxInt - minInt) <= 16 {
+                        for candidate in minInt...maxInt {
+                            let label = formattedDisplayValue(for: param, at: Float(candidate)).lowercased()
+                            if label.contains("sin") {
+                                param.setValue(Float(candidate), originator: nil)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyJ37CustomDefaults(to plugin: AVAudioUnit) {
+        guard let tree = plugin.auAudioUnit.parameterTree else { return }
+
+        let containsToken3: (String) -> Bool = { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "3" { return true }
+            let tokens = trimmed.components(separatedBy: CharacterSet.alphanumerics.inverted)
+            return tokens.contains("3")
+        }
+
+        for param in tree.allParameters {
+            let name = param.displayName.lowercased()
+            let ident = param.identifier.lowercased()
+            let combined = "\(name) \(ident)"
+            guard !combined.contains("bypass") else { continue }
+
+            let isDelayLevel = (combined.contains("delay") || combined.contains("echo"))
+                && (combined.contains("level") || combined.contains("lvl") || combined.contains("gain"))
+                && !combined.contains("feedback")
+                && !combined.contains("fdbk")
+                && !combined.contains("fbk")
+                && !combined.contains("time")
+                && !combined.contains("type")
+                && !combined.contains("sync")
+                && !combined.contains("hp")
+                && !combined.contains("lp")
+                && !combined.contains("filter")
+
+            let isOutputLevel = (name == "output" || ident == "output" || name == "out" || ident == "out" || combined.contains("output level") || combined.contains("out level") || combined.contains("output gain") || combined.contains("out gain"))
+                && !combined.contains("input")
+                && !combined.contains("delay")
+                && !combined.contains("echo")
+
+            let isModeledTracks = (combined.contains("modeled") && combined.contains("track"))
+                || combined.contains("modeled tracks")
+                || name == "tracks"
+                || ident == "tracks"
+
+            if isDelayLevel {
+                param.setValue(resolveParameterValue(param, targetDisplayValue: 0.0), originator: nil)
+            } else if isOutputLevel {
+                param.setValue(resolveParameterValue(param, targetDisplayValue: 0.0), originator: nil)
+            } else if isModeledTracks {
+                var matchedValue: Float?
+                if let strings = param.valueStrings, !strings.isEmpty,
+                   let idx = strings.firstIndex(where: containsToken3) {
+                    let count = max(1, strings.count - 1)
+                    let span = param.maxValue - param.minValue
+                    matchedValue = (span > 0 && abs(span - Float(count)) > 0.1)
+                        ? (param.minValue + (Float(idx) / Float(count)) * span)
+                        : (param.minValue + Float(idx))
+                } else {
+                    let minInt = Int(param.minValue.rounded(.down))
+                    let maxInt = Int(param.maxValue.rounded(.up))
+                    if maxInt >= minInt && (maxInt - minInt) <= 16 {
+                        for candidate in minInt...maxInt {
+                            let label = formattedDisplayValue(for: param, at: Float(candidate))
+                            if containsToken3(label) {
+                                matchedValue = Float(candidate)
+                                break
+                            }
+                        }
+                    }
+                }
+                param.setValue(matchedValue ?? param.maxValue, originator: nil)
+            }
+        }
+    }
+
+    private func applyL1UltramaximizerCustomDefaults(to plugin: AVAudioUnit) {
+        guard let tree = plugin.auAudioUnit.parameterTree else { return }
+
+        for param in tree.allParameters {
+            let name = param.displayName.lowercased()
+            let ident = param.identifier.lowercased()
+            let combined = "\(name) \(ident)"
+            guard !combined.contains("bypass") else { continue }
+
+            if combined.contains("thresh") {
+                param.setValue(resolveParameterValue(param, targetDisplayValue: -1.0), originator: nil)
+                break
+            }
+        }
+    }
+
+    private func captureBuiltInFXParameters(for node: AVAudioUnit?, aux: Int? = nil) -> [String: Float]? {
+        if let delay = node as? AVAudioUnitDelay {
+            if let aux = aux {
+                let time = Float(aux == 1 ? aux1DelayTime : aux2DelayTime)
+                let feedback = aux == 1 ? aux1DelayFeedback : aux2DelayFeedback
+                let lowPass = aux == 1 ? aux1DelayLowPass : aux2DelayLowPass
+                let wetDry = aux == 1 ? aux1DelayWetDry : aux2DelayWetDry
+                return [
+                    "delayTime": time,
+                    "feedback": feedback,
+                    "lowPassCutoff": lowPass,
+                    "wetDryMix": wetDry
+                ]
+            }
+            return [
+                "delayTime": Float(delay.delayTime),
+                "feedback": delay.feedback,
+                "lowPassCutoff": delay.lowPassCutoff,
+                "wetDryMix": delay.wetDryMix
+            ]
+        } else if let reverb = node as? AVAudioUnitReverb {
+            let wetDry: Float = aux.map { $0 == 1 ? aux1ReverbWetDry : aux2ReverbWetDry } ?? reverb.wetDryMix
+            return ["wetDryMix": wetDry]
+        } else if let distortion = node as? AVAudioUnitDistortion {
+            if let aux = aux {
+                return [
+                    "preGain": aux == 1 ? aux1DistortionPreGain : aux2DistortionPreGain,
+                    "wetDryMix": aux == 1 ? aux1DistortionWetDry : aux2DistortionWetDry
+                ]
+            }
+            return [
+                "preGain": distortion.preGain,
+                "wetDryMix": distortion.wetDryMix
+            ]
+        }
+        return nil
+    }
+
+    private func applyBuiltInFXParameters(
+        _ params: [String: Float]?,
+        to node: AVAudioUnit,
+        aux: Int? = nil
+    ) {
+        if let delay = node as? AVAudioUnitDelay {
+            if let params = params {
+                if let time = params["delayTime"] { delay.delayTime = Double(time) }
+                if let fbk = params["feedback"] { delay.feedback = fbk }
+                if let lpf = params["lowPassCutoff"] { delay.lowPassCutoff = lpf }
+                if let wet = params["wetDryMix"] { delay.wetDryMix = wet }
+            }
+            if let aux = aux {
+                syncAuxPublishedPropertiesFromNode(aux: aux)
+            }
+        } else if let reverb = node as? AVAudioUnitReverb {
+            if let params = params, let wet = params["wetDryMix"] {
+                reverb.wetDryMix = wet
+            }
+            if let aux = aux {
+                syncAuxPublishedPropertiesFromNode(aux: aux)
+            }
+        } else if let distortion = node as? AVAudioUnitDistortion {
+            if let params = params {
+                if let preGain = params["preGain"] { distortion.preGain = preGain }
+                if let wet = params["wetDryMix"] { distortion.wetDryMix = wet }
+            }
+            if let aux = aux {
+                syncAuxPublishedPropertiesFromNode(aux: aux)
+            }
+        }
+    }
+
+    private func syncAuxPublishedPropertiesFromNode(aux: Int) {
+        isApplyingLoadedAuxParameters = true
+        defer { isApplyingLoadedAuxParameters = false }
+
+        if aux == 1 {
+            if let reverb = aux1FXNode as? AVAudioUnitReverb {
+                aux1ReverbWetDry = reverb.wetDryMix
+            } else if let delay = aux1FXNode as? AVAudioUnitDelay {
+                aux1DelayTime = delay.delayTime
+                aux1DelayFeedback = delay.feedback
+                aux1DelayLowPass = delay.lowPassCutoff
+                aux1DelayWetDry = delay.wetDryMix
+            } else if let distortion = aux1FXNode as? AVAudioUnitDistortion {
+                aux1DistortionPreGain = distortion.preGain
+                aux1DistortionWetDry = distortion.wetDryMix
+            }
+        } else if aux == 2 {
+            if let reverb = aux2FXNode as? AVAudioUnitReverb {
+                aux2ReverbWetDry = reverb.wetDryMix
+            } else if let delay = aux2FXNode as? AVAudioUnitDelay {
+                aux2DelayTime = delay.delayTime
+                aux2DelayFeedback = delay.feedback
+                aux2DelayLowPass = delay.lowPassCutoff
+                aux2DelayWetDry = delay.wetDryMix
+            } else if let distortion = aux2FXNode as? AVAudioUnitDistortion {
+                aux2DistortionPreGain = distortion.preGain
+                aux2DistortionWetDry = distortion.wetDryMix
+            }
+        }
+    }
+
+    private func captureOptionalFXSlotConfiguration(
+        node: AVAudioUnit?,
+        pluginName: String?,
+        fallbackBuiltInType: AuxEffectType = .reverb
+    ) -> FXSlotConfiguration? {
+        guard let node = node else { return nil }
+        let desc = node.audioComponentDescription
+        return FXSlotConfiguration(
+            builtInEffectRawValue: fallbackBuiltInType.rawValue,
+            pluginName: pluginName,
+            componentDescription: AudioComponentDescriptorData(
+                componentType: desc.componentType,
+                componentSubType: desc.componentSubType,
+                componentManufacturer: desc.componentManufacturer
+            ),
+            fullStateData: encodeFullState(for: node),
+            builtInParameters: captureBuiltInFXParameters(for: node)
+        )
+    }
+
+    private func captureFXSlotConfiguration(
+        aux: Int,
+        builtInType: AuxEffectType,
+        builtInNode: AVAudioUnitEffect,
+        customNode: AVAudioUnit?,
+        pluginName: String?
+    ) -> FXSlotConfiguration {
+        if let customNode = customNode {
+            let desc = customNode.audioComponentDescription
+            return FXSlotConfiguration(
+                builtInEffectRawValue: builtInType.rawValue,
+                pluginName: pluginName,
+                componentDescription: AudioComponentDescriptorData(
+                    componentType: desc.componentType,
+                    componentSubType: desc.componentSubType,
+                    componentManufacturer: desc.componentManufacturer
+                ),
+                fullStateData: encodeFullState(for: customNode),
+                builtInParameters: nil
+            )
+        } else {
+            configureAuxEffectNode(builtInNode, type: builtInType, aux: aux)
+            return FXSlotConfiguration(
+                builtInEffectRawValue: builtInType.rawValue,
+                pluginName: nil,
+                componentDescription: nil,
+                fullStateData: encodeFullState(for: builtInNode),
+                builtInParameters: captureBuiltInFXParameters(for: builtInNode, aux: aux)
+            )
+        }
+    }
+
+    private func descriptorMatches(
+        _ node: AVAudioUnit,
+        _ saved: AudioComponentDescriptorData
+    ) -> Bool {
+        let desc = node.audioComponentDescription
+        return desc.componentType == saved.componentType &&
+            desc.componentSubType == saved.componentSubType &&
+            desc.componentManufacturer == saved.componentManufacturer
+    }
+
+    private struct InstantiatedPluginCandidate {
+        let audioUnit: AVAudioUnit?
+        let pluginName: String
+        let inputFormat: AVAudioFormat?
+        let outputFormat: AVAudioFormat?
+        let errorMessage: String?
+    }
+
+    private enum ResolvedFXSlotPlan {
+        case noChange
+        case clearToNone(error: String?)
+        case keepExistingAndApplyState(Data?, builtInParameters: [String: Float]?)
+        case applyBuiltIn(type: AuxEffectType, stateData: Data?, builtInParameters: [String: Float]?)
+        case applyCustomPlugin(
+            plugin: AVAudioUnit,
+            name: String,
+            inputFormat: AVAudioFormat,
+            outputFormat: AVAudioFormat,
+            stateData: Data?,
+            builtInParameters: [String: Float]?
+        )
+        case failedPluginFallback(
+            error: String,
+            fallbackType: AuxEffectType
+        )
+
+        var requiresGraphRebuild: Bool {
+            switch self {
+            case .noChange, .keepExistingAndApplyState:
+                return false
+            case .clearToNone, .applyBuiltIn, .applyCustomPlugin, .failedPluginFallback:
+                return true
+            }
+        }
+
+        var requiresStateMutation: Bool {
+            switch self {
+            case .noChange:
+                return false
+            case .clearToNone, .keepExistingAndApplyState, .applyBuiltIn, .applyCustomPlugin, .failedPluginFallback:
+                return true
+            }
+        }
+    }
+
+    private func beginPluginLoadIfNeeded(
+        config: FXSlotConfiguration?,
+        currentCustomNode: AVAudioUnit?,
+        engineSampleRate: Double,
+        group: DispatchGroup,
+        completion: @escaping (InstantiatedPluginCandidate?) -> Void
+    ) {
+        guard let config = config,
+              let descData = config.componentDescription else {
+            completion(nil)
+            return
+        }
+
+        if let existing = currentCustomNode,
+           descriptorMatches(existing, descData) {
+            completion(nil)
+            return
+        }
+
+        let desc = AudioComponentDescription(
+            componentType: descData.componentType,
+            componentSubType: descData.componentSubType,
+            componentManufacturer: descData.componentManufacturer,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+
+        let matched = AVAudioUnitComponentManager.shared().components(matching: desc)
+        let resolvedName = config.pluginName ?? matched.first?.name ?? "AU Plugin"
+
+        guard !matched.isEmpty else {
+            completion(
+                InstantiatedPluginCandidate(
+                    audioUnit: nil,
+                    pluginName: resolvedName,
+                    inputFormat: nil,
+                    outputFormat: nil,
+                    errorMessage: "Plugin '\(resolvedName)' non trovato su questo Mac."
+                )
+            )
+            return
+        }
+
+        group.enter()
+        AVAudioUnit.instantiate(with: desc, options: []) { [weak self] audioUnit, error in
+            if let error = error {
+                completion(
+                    InstantiatedPluginCandidate(
+                        audioUnit: nil,
+                        pluginName: resolvedName,
+                        inputFormat: nil,
+                        outputFormat: nil,
+                        errorMessage: error.localizedDescription
+                    )
+                )
+            } else if let audioUnit = audioUnit, let self = self {
+                switch self.negotiatePluginFormats(for: audioUnit, engineSampleRate: engineSampleRate) {
+                case .valid(let inFmt, let outFmt):
+                    completion(
+                        InstantiatedPluginCandidate(
+                            audioUnit: audioUnit,
+                            pluginName: resolvedName,
+                            inputFormat: inFmt,
+                            outputFormat: outFmt,
+                            errorMessage: nil
+                        )
+                    )
+                case .invalid(let reason):
+                    completion(
+                        InstantiatedPluginCandidate(
+                            audioUnit: nil,
+                            pluginName: resolvedName,
+                            inputFormat: nil,
+                            outputFormat: nil,
+                            errorMessage: reason
+                        )
+                    )
+                }
+            } else {
+                completion(
+                    InstantiatedPluginCandidate(
+                        audioUnit: nil,
+                        pluginName: resolvedName,
+                        inputFormat: nil,
+                        outputFormat: nil,
+                        errorMessage: "Impossibile istanziare '\(resolvedName)'."
+                    )
+                )
+            }
+            group.leave()
+        }
+    }
+
+    private func resolveSlotPlan(
+        config: FXSlotConfiguration?,
+        currentBuiltInType: AuxEffectType,
+        currentCustomNode: AVAudioUnit?,
+        candidate: InstantiatedPluginCandidate?
+    ) -> ResolvedFXSlotPlan {
+        guard let config = config else {
+            return .noChange
+        }
+
+        let fallbackType = AuxEffectType(rawValue: config.builtInEffectRawValue) ?? currentBuiltInType
+
+        if let descData = config.componentDescription {
+            if let existing = currentCustomNode,
+               descriptorMatches(existing, descData) {
+                return .keepExistingAndApplyState(
+                    config.fullStateData,
+                    builtInParameters: config.builtInParameters
+                )
+            }
+
+            if let candidate = candidate {
+                if let errorMsg = candidate.errorMessage {
+                    return .failedPluginFallback(
+                        error: errorMsg,
+                        fallbackType: fallbackType
+                    )
+                }
+
+                if let audioUnit = candidate.audioUnit,
+                   let inFmt = candidate.inputFormat,
+                   let outFmt = candidate.outputFormat {
+                    return .applyCustomPlugin(
+                        plugin: audioUnit,
+                        name: candidate.pluginName,
+                        inputFormat: inFmt,
+                        outputFormat: outFmt,
+                        stateData: config.fullStateData,
+                        builtInParameters: config.builtInParameters
+                    )
+                }
+            }
+
+            return .failedPluginFallback(
+                error: "Plugin salvato non disponibile.",
+                fallbackType: fallbackType
+            )
+        } else {
+            if currentCustomNode == nil && currentBuiltInType == fallbackType {
+                return .keepExistingAndApplyState(
+                    config.fullStateData,
+                    builtInParameters: config.builtInParameters
+                )
+            }
+            return .applyBuiltIn(
+                type: fallbackType,
+                stateData: config.fullStateData,
+                builtInParameters: config.builtInParameters
+            )
+        }
+    }
+
+    private func resolveOptionalSlotPlan(
+        config: FXSlotConfiguration?,
+        currentNode: AVAudioUnit?,
+        shouldClearWhenNil: Bool,
+        candidate: InstantiatedPluginCandidate?
+    ) -> ResolvedFXSlotPlan {
+        guard let config = config else {
+            if shouldClearWhenNil && currentNode != nil {
+                return .clearToNone(error: nil)
+            }
+            return .noChange
+        }
+
+        if let descData = config.componentDescription {
+            if let existing = currentNode,
+               descriptorMatches(existing, descData) {
+                return .keepExistingAndApplyState(
+                    config.fullStateData,
+                    builtInParameters: config.builtInParameters
+                )
+            }
+
+            if let candidate = candidate {
+                if let errorMsg = candidate.errorMessage {
+                    return .clearToNone(error: errorMsg)
+                }
+
+                if let audioUnit = candidate.audioUnit,
+                   let inFmt = candidate.inputFormat,
+                   let outFmt = candidate.outputFormat {
+                    return .applyCustomPlugin(
+                        plugin: audioUnit,
+                        name: candidate.pluginName,
+                        inputFormat: inFmt,
+                        outputFormat: outFmt,
+                        stateData: config.fullStateData,
+                        builtInParameters: config.builtInParameters
+                    )
+                }
+            }
+
+            return .clearToNone(error: "Plugin salvato non disponibile.")
+        } else {
+            let builtInType = AuxEffectType(rawValue: config.builtInEffectRawValue) ?? .reverb
+            let builtInNode = makeAuxEffectNode(for: builtInType, aux: 0, reverbPreset: .largeHall)
+            let inFmt = validatedPluginFormat(builtInNode.inputFormat(forBus: 0))
+            let outFmt = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
+            return .applyCustomPlugin(
+                plugin: builtInNode,
+                name: builtInType.defaultDisplayName,
+                inputFormat: inFmt,
+                outputFormat: outFmt,
+                stateData: config.fullStateData,
+                builtInParameters: config.builtInParameters
+            )
+        }
     }
 
     func loadHighlightedPack(autoPlay: Bool = false) {
@@ -1650,9 +5197,14 @@ class LiveStemBackend: ObservableObject {
         }
 
         let pack = availablePacks[packIndex]
+        PerfLogger.shared.pushContext("loadStemPack: \(pack.metadata.packName)")
+        defer { PerfLogger.shared.popContext() }
+
         let fm = FileManager.default
 
         stopAll()
+        packSaveMessage = nil
+        packSaveIsError = false
 
         let allowedExt: Set<String> = [
             "wav", "aif", "aiff", "mp3", "m4a", "flac"
@@ -1674,8 +5226,8 @@ class LiveStemBackend: ObservableObject {
                 ) == .orderedAscending
             }
 
-        // Gli Stem Pack caricano solo CH1–CH6.
         let stemChannelCount = min(6, channels.count)
+        var targetURLs = [URL?](repeating: nil, count: stemChannelCount)
 
         for i in 0..<stemChannelCount {
             let explicitStem = audioFiles.first {
@@ -1683,33 +5235,602 @@ class LiveStemBackend: ObservableObject {
                     .lastPathComponent.lowercased() == "stem\(i + 1)"
             }
 
-            let fileURL = explicitStem ??
+            targetURLs[i] = explicitStem ??
                 (i < audioFiles.count ? audioFiles[i] : nil)
-
-            if let url = fileURL {
-                channels[i].loadFile(
-                    url: url,
-                    loop: true,
-                    autoPlay: false
-                )
-            } else {
-                channels[i].clearAudio()
-            }
         }
 
-        // CH7 e CH8 sono return FX, mai sorgenti audio.
-        for i in stemChannelCount..<channels.count {
-            channels[i].clearAudio()
-        }
+        let loadID = UUID()
+        setCurrentPackLoadGeneration(loadID)
 
         highlightedPackIndex = packIndex
         loadedPackName = pack.metadata.packName
+        loadedPackURL = pack.folderURL
         isPlaying = false
+        isLoadingPack = true
 
-        print("[STEMPACKS] Caricato pack '\(loadedPackName)' (\(audioFiles.count) file)")
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var decodedResults = [(file: AVAudioFile, buffer: AVAudioPCMBuffer)?](
+            repeating: nil,
+            count: stemChannelCount
+        )
 
-        if autoPlay {
-            playAll()
+        let totalChannels = channels.count
+        let savedInserts = pack.metadata.channelInsertFX
+        let hasNewInsertSchema = (savedInserts != nil)
+
+        var targetInsertConfigs = [FXSlotConfiguration?](repeating: nil, count: totalChannels)
+        if let savedInserts = savedInserts {
+            for i in 0..<min(totalChannels, savedInserts.count) {
+                targetInsertConfigs[i] = savedInserts[i]
+            }
+        } else if let legacyPad = pack.metadata.padFX {
+            for i in 0..<min(6, totalChannels) {
+                targetInsertConfigs[i] = legacyPad
+            }
+        }
+
+        var insertCandidates = [InstantiatedPluginCandidate?](repeating: nil, count: totalChannels)
+        var masterCandidate: InstantiatedPluginCandidate?
+        var aux1Candidate: InstantiatedPluginCandidate?
+        var aux2Candidate: InstantiatedPluginCandidate?
+
+        let decodeGroup = DispatchGroup()
+        for i in 0..<stemChannelCount {
+            guard let url = targetURLs[i] else { continue }
+            if let reused = channels[i].reusableDecodedAudio(for: url) {
+                decodedResults[i] = reused
+                continue
+            }
+            decodeGroup.enter()
+            packDecodeQueue.async { [weak self] in
+                guard let self = self,
+                      self.isCurrentPackLoadGeneration(loadID) else {
+                    decodeGroup.leave()
+                    return
+                }
+                self.packDecodeSemaphore.wait()
+                defer { self.packDecodeSemaphore.signal() }
+                guard self.isCurrentPackLoadGeneration(loadID) else {
+                    decodeGroup.leave()
+                    return
+                }
+                let decoded = AudioChannelStrip.decodeStereoBuffer(
+                    from: url,
+                    channelIndex: i
+                )
+                lock.lock()
+                decodedResults[i] = decoded
+                lock.unlock()
+                decodeGroup.leave()
+            }
+        }
+
+        let metaURL = pack.folderURL.appendingPathComponent("metadata.json")
+        let hasVerifiedSavedBPM: Bool = {
+            if pack.metadata.isBPMVerified == true && pack.metadata.bpm > 0 {
+                return true
+            }
+            guard let data = try? Data(contentsOf: metaURL),
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let savedBPM = dict["bpm"] as? Double,
+                  savedBPM > 0 else {
+                return false
+            }
+            if (dict["isBPMVerified"] as? Bool) == true {
+                return true
+            }
+            return abs(savedBPM - 120.0) >= 0.05
+        }()
+        var detectedBPM: Double?
+
+        group.enter()
+        decodeGroup.notify(queue: packDecodeQueue) { [weak self] in
+            defer { group.leave() }
+            guard let self = self,
+                  self.isCurrentPackLoadGeneration(loadID) else {
+                return
+            }
+            if !hasVerifiedSavedBPM {
+                lock.lock()
+                let buffers = decodedResults.compactMap { $0?.buffer }
+                lock.unlock()
+
+                if let audioBPM = Self.detectBPMFromAudioBuffers(buffers) {
+                    lock.lock()
+                    detectedBPM = audioBPM
+                    lock.unlock()
+                } else if let metaFallback = Self.detectBPMForPack(folderURL: pack.folderURL, audioFiles: audioFiles) {
+                    lock.lock()
+                    detectedBPM = metaFallback
+                    lock.unlock()
+                }
+            }
+        }
+
+        let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+
+        for i in 0..<totalChannels {
+            beginPluginLoadIfNeeded(
+                config: targetInsertConfigs[i],
+                currentCustomNode: channels[i].insertFXNode,
+                engineSampleRate: engineSampleRate,
+                group: group
+            ) { candidate in
+                lock.lock()
+                insertCandidates[i] = candidate
+                lock.unlock()
+            }
+        }
+
+        beginPluginLoadIfNeeded(
+            config: pack.metadata.masterFX,
+            currentCustomNode: masterFXNode,
+            engineSampleRate: engineSampleRate,
+            group: group
+        ) { candidate in
+            lock.lock()
+            masterCandidate = candidate
+            lock.unlock()
+        }
+
+        let targetAux1Config = pack.metadata.aux1FX ?? Self.defaultAux1Config
+        let targetAux2Config = pack.metadata.aux2FX ?? Self.defaultAux2Config
+
+        beginPluginLoadIfNeeded(
+            config: targetAux1Config,
+            currentCustomNode: aux1CustomFXNode,
+            engineSampleRate: engineSampleRate,
+            group: group
+        ) { candidate in
+            lock.lock()
+            aux1Candidate = candidate
+            lock.unlock()
+        }
+
+        beginPluginLoadIfNeeded(
+            config: targetAux2Config,
+            currentCustomNode: aux2CustomFXNode,
+            engineSampleRate: engineSampleRate,
+            group: group
+        ) { candidate in
+            lock.lock()
+            aux2Candidate = candidate
+            lock.unlock()
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self = self,
+                  self.packLoadGeneration == loadID else {
+                return
+            }
+
+            PerfLogger.shared.withContext("loadStemPack.apply: \(pack.metadata.packName)") {
+                let applyStart = HostTimeClock.nowTicks()
+                self.isLoadingPack = false
+
+                // 1. Ripristina Gain, EQ, BPM e Track Shift per canale.
+                let packBPM: Double
+                if hasVerifiedSavedBPM && pack.metadata.bpm > 0 {
+                    packBPM = pack.metadata.bpm
+                } else if let detected = detectedBPM {
+                    packBPM = detected
+                    if let idx = self.availablePacks.firstIndex(where: { $0.folderURL == pack.folderURL }) {
+                        self.availablePacks[idx].metadata.bpm = detected
+                        self.availablePacks[idx].metadata.isBPMVerified = true
+                    }
+                    print("[STEMPACKS BPM] Calcolato BPM automatico per '\(pack.metadata.packName)': \(String(format: "%.2f", detected))")
+                } else {
+                    packBPM = pack.metadata.bpm > 0 ? pack.metadata.bpm : 120.0
+                }
+                self.bpmPersistWorkItem?.cancel()
+                self.activePackBPM = packBPM
+                self.bpmTapTimestamps.removeAll()
+                self.lastControllerAux2TimeWriteTicks = 0
+                self.lastControllerAux2FeedbackWriteTicks = 0
+                let savedChannels = pack.metadata.channelSettings
+                for i in 0..<self.channels.count {
+                    if i < savedChannels.count {
+                        let s = savedChannels[i]
+                        self.channels[i].gainValue = max(-12.0, min(12.0, Double(s.gainDB)))
+                        self.channels[i].lowValue = max(-12.0, min(12.0, Double(s.lowGainDB)))
+                        self.channels[i].midValue = max(-12.0, min(12.0, Double(s.midGainDB)))
+                        self.channels[i].highValue = max(-12.0, min(12.0, Double(s.highGainDB)))
+                        self.channels[i].configureTrackShift(beats: s.trackShiftBeats, bpm: packBPM)
+                        if let insertActive = s.isInsertActive {
+                            self.channels[i].isInsertActive = insertActive
+                        }
+                        if i < 6, let aux1Send = s.aux1Send {
+                            self.channels[i].aux1Value = max(0.0, min(100.0, aux1Send))
+                        }
+                        if i < 7, let aux2Send = s.aux2Send {
+                            self.channels[i].aux2Value = max(0.0, min(100.0, aux2Send))
+                        }
+                    } else {
+                        self.channels[i].gainValue = 0.0
+                        self.channels[i].lowValue = 0.0
+                        self.channels[i].midValue = 0.0
+                        self.channels[i].highValue = 0.0
+                        self.channels[i].configureTrackShift(beats: 0, bpm: packBPM)
+                    }
+                }
+
+                // 2. Risolvi e applica configurazione FX (Insert per canale + Master + AUX1/2).
+                let fxStart = HostTimeClock.nowTicks()
+                let insertPlans: [ResolvedFXSlotPlan] = (0..<self.channels.count).map { i in
+                    self.resolveOptionalSlotPlan(
+                        config: targetInsertConfigs[i],
+                        currentNode: self.channels[i].insertFXNode,
+                        shouldClearWhenNil: hasNewInsertSchema,
+                        candidate: insertCandidates[i]
+                    )
+                }
+
+                let masterPlan = self.resolveOptionalSlotPlan(
+                    config: pack.metadata.masterFX,
+                    currentNode: self.masterFXNode,
+                    shouldClearWhenNil: hasNewInsertSchema,
+                    candidate: masterCandidate
+                )
+
+                let aux1Plan = self.resolveSlotPlan(
+                    config: targetAux1Config,
+                    currentBuiltInType: self.aux1EffectType,
+                    currentCustomNode: self.aux1CustomFXNode,
+                    candidate: aux1Candidate
+                )
+
+                let aux2Plan = self.resolveSlotPlan(
+                    config: targetAux2Config,
+                    currentBuiltInType: self.aux2EffectType,
+                    currentCustomNode: self.aux2CustomFXNode,
+                    candidate: aux2Candidate
+                )
+
+                for i in 0..<insertPlans.count {
+                    if case .noChange = insertPlans[i] {} else {
+                        self.pluginWindowManager.closeWindow(for: .channelInsert(i))
+                        self.channels[i].insertLoadRequestID = UUID()
+                    }
+                }
+
+                if case .noChange = masterPlan {} else {
+                    self.pluginWindowManager.closeWindow(for: .master)
+                    self.masterPluginLoadRequestID = UUID()
+                }
+
+                if case .noChange = aux1Plan {} else {
+                    self.pluginWindowManager.closeWindow(for: .aux1)
+                    self.aux1PluginLoadRequestID = UUID()
+                }
+
+                if case .noChange = aux2Plan {} else {
+                    self.pluginWindowManager.closeWindow(for: .aux2)
+                    self.aux2PluginLoadRequestID = UUID()
+                }
+
+                let needsGraphRebuild =
+                    insertPlans.contains(where: { $0.requiresGraphRebuild }) ||
+                    masterPlan.requiresGraphRebuild ||
+                    aux1Plan.requiresGraphRebuild ||
+                    aux2Plan.requiresGraphRebuild
+
+                let needsStateMutation =
+                    insertPlans.contains(where: { $0.requiresStateMutation }) ||
+                    masterPlan.requiresStateMutation ||
+                    aux1Plan.requiresStateMutation ||
+                    aux2Plan.requiresStateMutation
+
+                var insertFxMs = 0.0
+                var masterFxMs = 0.0
+                var aux1FxMs = 0.0
+                var aux2FxMs = 0.0
+
+                let applyMutations = {
+                    let t0 = HostTimeClock.nowTicks()
+                    for i in 0..<insertPlans.count {
+                        self.applyResolvedSlotPlan(insertPlans[i], slot: .channelInsert(i))
+                    }
+                    let t1 = HostTimeClock.nowTicks()
+                    self.applyResolvedSlotPlan(masterPlan, slot: .master)
+                    let t2 = HostTimeClock.nowTicks()
+                    self.applyResolvedSlotPlan(aux1Plan, slot: .aux1)
+                    let t3 = HostTimeClock.nowTicks()
+                    self.applyResolvedSlotPlan(aux2Plan, slot: .aux2)
+                    let t4 = HostTimeClock.nowTicks()
+
+                    insertFxMs = HostTimeClock.milliseconds(from: t0, to: t1)
+                    masterFxMs = HostTimeClock.milliseconds(from: t1, to: t2)
+                    aux1FxMs = HostTimeClock.milliseconds(from: t2, to: t3)
+                    aux2FxMs = HostTimeClock.milliseconds(from: t3, to: t4)
+                }
+
+                if needsGraphRebuild {
+                    self.performAudioGraphUpdate(resumeIfPlaying: false) {
+                        applyMutations()
+                    }
+                } else if needsStateMutation {
+                    self.isReconfiguringAudioGraph = true
+                    self.engine.stop()
+                    applyMutations()
+                    self.isReconfiguringAudioGraph = false
+                    self.startEngine()
+                } else {
+                    applyMutations()
+                }
+                if pack.metadata.aux2FX == nil {
+                    if let aux2Node = self.aux2CustomFXNode,
+                       let defaultDesc = Self.defaultAux2Config.componentDescription,
+                       self.descriptorMatches(aux2Node, defaultDesc) {
+                        self.applyJ37CustomDefaults(to: aux2Node)
+                    }
+                    self.applyDefaultDelayTempoToAux2()
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                        guard let self = self,
+                              self.packLoadGeneration == loadID else {
+                            return
+                        }
+                        self.syncChannel8KnobsFromAux2Parameters()
+                    }
+                }
+                let fxTotalMs = HostTimeClock.milliseconds(from: fxStart)
+
+                // 3. Installa i buffer audio decodificati.
+                let audioStart = HostTimeClock.nowTicks()
+                let packTrimSeconds = max(0.0, pack.metadata.leadingTrimSeconds ?? 0.0)
+                for i in 0..<stemChannelCount {
+                    let savedLoop = (i < savedChannels.count) ? savedChannels[i].isLooping : false
+                    if let decoded = decodedResults[i] {
+                        self.channels[i].installDecodedAudio(
+                            file: decoded.file,
+                            buffer: decoded.buffer,
+                            loop: savedLoop,
+                            autoPlay: false,
+                            initialTrimSeconds: packTrimSeconds
+                        )
+                    } else {
+                        self.channels[i].clearAudio()
+                    }
+                }
+
+                // CH7 e CH8 sono return FX, mai sorgenti audio.
+                for i in stemChannelCount..<self.channels.count {
+                    self.channels[i].clearAudio()
+                }
+                self.activePackTrimSeconds = packTrimSeconds
+                self.refreshHasLoadedStemState()
+                let audioMs = HostTimeClock.milliseconds(from: audioStart)
+                let totalApplyMs = HostTimeClock.milliseconds(from: applyStart)
+
+                if totalApplyMs >= 50.0 {
+                    PerfLogger.shared.log(String(
+                        format: "[PERF PACK] '%@' apply=%.1fms (fx=%.1fms [ins=%.1f m=%.1f a1=%.1f a2=%.1f] rebuild=%@ audio=%.1fms)",
+                        self.loadedPackName,
+                        totalApplyMs,
+                        fxTotalMs,
+                        insertFxMs,
+                        masterFxMs,
+                        aux1FxMs,
+                        aux2FxMs,
+                        needsGraphRebuild ? "YES" : "NO",
+                        audioMs
+                    ))
+                }
+
+                print("[STEMPACKS] Caricato pack '\(self.loadedPackName)' (\(audioFiles.count) file)")
+
+                if autoPlay {
+                    self.playAll()
+                }
+            }
+        }
+    }
+
+    private func applyResolvedSlotPlan(
+        _ plan: ResolvedFXSlotPlan,
+        slot: AuxPluginSlot
+    ) {
+        switch slot {
+        case .channelInsert(let index):
+            guard index >= 0 && index < channels.count else { return }
+            let channel = channels[index]
+
+            switch plan {
+            case .noChange:
+                channel.applyInsertBypassState()
+
+            case .clearToNone(let error):
+                detachAndClearNode(channel.insertFXNode)
+                channel.insertFXNode = nil
+                channel.insertInputFormat = nil
+                channel.insertOutputFormat = nil
+                channel.insertPluginName = nil
+                channel.insertPluginError = error
+
+            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+                if let target = channel.insertFXNode {
+                    applyFullState(stateData, to: target)
+                    applyBuiltInFXParameters(builtInParameters, to: target)
+                    channel.applyInsertBypassState()
+                }
+                channel.insertPluginError = nil
+
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, let builtInParameters):
+                detachAndClearNode(channel.insertFXNode)
+                channel.insertFXNode = plugin
+                channel.insertInputFormat = inFmt
+                channel.insertOutputFormat = outFmt
+                channel.insertPluginName = name
+                channel.insertPluginError = nil
+                applyFullState(stateData, to: plugin)
+                applyBuiltInFXParameters(builtInParameters, to: plugin)
+                channel.applyInsertBypassState()
+
+            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+                detachAndClearNode(channel.insertFXNode)
+                let builtInNode = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
+                channel.insertFXNode = builtInNode
+                channel.insertInputFormat = validatedPluginFormat(builtInNode.inputFormat(forBus: 0))
+                channel.insertOutputFormat = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
+                channel.insertPluginName = type.defaultDisplayName
+                channel.insertPluginError = nil
+                applyFullState(stateData, to: builtInNode)
+                applyBuiltInFXParameters(builtInParameters, to: builtInNode)
+                channel.applyInsertBypassState()
+
+            case .failedPluginFallback(let error, _):
+                detachAndClearNode(channel.insertFXNode)
+                channel.insertFXNode = nil
+                channel.insertInputFormat = nil
+                channel.insertOutputFormat = nil
+                channel.insertPluginName = nil
+                channel.insertPluginError = error
+            }
+
+        case .master:
+            switch plan {
+            case .noChange:
+                break
+
+            case .clearToNone(let error):
+                detachAndClearNode(masterFXNode)
+                masterFXNode = nil
+                masterFXInputFormat = nil
+                masterFXOutputFormat = nil
+                masterPluginName = nil
+                masterPluginError = error
+
+            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+                if let target = masterFXNode {
+                    applyFullState(stateData, to: target)
+                    applyBuiltInFXParameters(builtInParameters, to: target)
+                }
+                masterPluginError = nil
+
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, let builtInParameters):
+                detachAndClearNode(masterFXNode)
+                masterFXNode = plugin
+                masterFXInputFormat = inFmt
+                masterFXOutputFormat = outFmt
+                masterPluginName = name
+                masterPluginError = nil
+                applyFullState(stateData, to: plugin)
+                applyBuiltInFXParameters(builtInParameters, to: plugin)
+
+            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+                detachAndClearNode(masterFXNode)
+                let builtInNode = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
+                masterFXNode = builtInNode
+                masterFXInputFormat = validatedPluginFormat(builtInNode.inputFormat(forBus: 0))
+                masterFXOutputFormat = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
+                masterPluginName = type.defaultDisplayName
+                masterPluginError = nil
+                applyFullState(stateData, to: builtInNode)
+                applyBuiltInFXParameters(builtInParameters, to: builtInNode)
+
+            case .failedPluginFallback(let error, _):
+                detachAndClearNode(masterFXNode)
+                masterFXNode = nil
+                masterFXInputFormat = nil
+                masterFXOutputFormat = nil
+                masterPluginName = nil
+                masterPluginError = error
+            }
+
+        case .aux1:
+            switch plan {
+            case .noChange, .clearToNone:
+                break
+
+            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+                let target: AVAudioUnit = aux1CustomFXNode ?? aux1FXNode
+                applyFullState(stateData, to: target)
+                if aux1CustomFXNode == nil {
+                    applyBuiltInFXParameters(builtInParameters, to: target, aux: 1)
+                }
+                aux1PluginError = nil
+
+            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+                detachAndClearNode(aux1CustomFXNode)
+                aux1CustomFXNode = nil
+                aux1CustomInputFormat = nil
+                aux1CustomOutputFormat = nil
+                aux1PluginName = nil
+                aux1PluginError = nil
+                aux1EffectType = type
+                aux1FXNode = makeAuxEffectNode(for: type, aux: 1)
+                applyFullState(stateData, to: aux1FXNode)
+                applyBuiltInFXParameters(builtInParameters, to: aux1FXNode, aux: 1)
+
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, _):
+                detachAndClearNode(aux1CustomFXNode)
+                aux1CustomFXNode = plugin
+                aux1CustomInputFormat = inFmt
+                aux1CustomOutputFormat = outFmt
+                aux1PluginName = name
+                aux1PluginError = nil
+                applyFullState(stateData, to: plugin)
+
+            case .failedPluginFallback(let error, let fallbackType):
+                detachAndClearNode(aux1CustomFXNode)
+                aux1CustomFXNode = nil
+                aux1CustomInputFormat = nil
+                aux1CustomOutputFormat = nil
+                aux1PluginName = nil
+                aux1PluginError = error
+                aux1EffectType = fallbackType
+                aux1FXNode = makeAuxEffectNode(for: fallbackType, aux: 1)
+            }
+
+        case .aux2:
+            switch plan {
+            case .noChange, .clearToNone:
+                break
+
+            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+                let target: AVAudioUnit = aux2CustomFXNode ?? aux2FXNode
+                applyFullState(stateData, to: target)
+                if aux2CustomFXNode == nil {
+                    applyBuiltInFXParameters(builtInParameters, to: target, aux: 2)
+                }
+                aux2PluginError = nil
+                syncChannel8KnobsFromAux2Parameters()
+
+            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+                detachAndClearNode(aux2CustomFXNode)
+                aux2CustomFXNode = nil
+                aux2CustomInputFormat = nil
+                aux2CustomOutputFormat = nil
+                aux2PluginName = nil
+                aux2PluginError = nil
+                aux2EffectType = type
+                aux2FXNode = makeAuxEffectNode(for: type, aux: 2)
+                applyFullState(stateData, to: aux2FXNode)
+                applyBuiltInFXParameters(builtInParameters, to: aux2FXNode, aux: 2)
+                refreshAux2ParameterBindings()
+
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, _):
+                detachAndClearNode(aux2CustomFXNode)
+                aux2CustomFXNode = plugin
+                aux2CustomInputFormat = inFmt
+                aux2CustomOutputFormat = outFmt
+                aux2PluginName = name
+                aux2PluginError = nil
+                applyFullState(stateData, to: plugin)
+                refreshAux2ParameterBindings()
+
+            case .failedPluginFallback(let error, let fallbackType):
+                detachAndClearNode(aux2CustomFXNode)
+                aux2CustomFXNode = nil
+                aux2CustomInputFormat = nil
+                aux2CustomOutputFormat = nil
+                aux2PluginName = nil
+                aux2PluginError = error
+                aux2EffectType = fallbackType
+                aux2FXNode = makeAuxEffectNode(for: fallbackType, aux: 2)
+                refreshAux2ParameterBindings()
+            }
         }
     }
 
@@ -1733,104 +5854,208 @@ class LiveStemBackend: ObservableObject {
 
     // MARK: - Trasporto e Navigazione Brani
     private func startLoadedChannelsSynchronously() {
-        startEngine()
+        PerfLogger.shared.withContext("playAll(start)") {
+            let t0 = HostTimeClock.nowTicks()
+            startEngine()
 
-        guard engine.isRunning,
-            hasValidOutputFormat() else {
-            isPlaying = false
-            return
-        }
-
-        // Prima prepariamo tutti i player.
-        var channelsToStart: [AudioChannelStrip] = []
-
-        for channel in channels {
-            guard ensureChannelReady(channel) else {
-                continue
+            guard engine.isRunning,
+                  hasValidOutputFormat() else {
+                isPlaying = false
+                updateTransportLEDs()
+                return
             }
 
-            if channel.prepareForSynchronizedStart() {
-                channelsToStart.append(channel)
+            let readyChannels = ensureChannelsReadyForPlayback(channels)
+            let t1 = HostTimeClock.nowTicks()
+
+            // Prima prepariamo tutti i player.
+            var channelsToStart: [AudioChannelStrip] = []
+            for channel in readyChannels {
+                if channel.prepareForSynchronizedStart() {
+                    channelsToStart.append(channel)
+                }
+            }
+            let t2 = HostTimeClock.nowTicks()
+
+            guard !channelsToStart.isEmpty else {
+                isPlaying = false
+                updateTransportLEDs()
+                return
+            }
+
+            // Un solo istante di partenza per tutti i player.
+            let startHostTime = mach_absolute_time()
+                + AVAudioTime.hostTime(forSeconds: 0.12)
+
+            for channel in channelsToStart {
+                channel.startAtHostTime(startHostTime)
+            }
+            let t3 = HostTimeClock.nowTicks()
+
+            isPlaying = true
+            updateTransportLEDs()
+            let t4 = HostTimeClock.nowTicks()
+
+            let totalMs = HostTimeClock.milliseconds(from: t0, to: t4)
+            if totalMs >= 40.0 {
+                PerfLogger.shared.log(String(
+                    format: "[PERF PLAY] start ch=%d total=%.1fms (ready=%.1f prep=%.1f play=%.1f ui=%.1f)",
+                    channelsToStart.count,
+                    totalMs,
+                    HostTimeClock.milliseconds(from: t0, to: t1),
+                    HostTimeClock.milliseconds(from: t1, to: t2),
+                    HostTimeClock.milliseconds(from: t2, to: t3),
+                    HostTimeClock.milliseconds(from: t3, to: t4)
+                ))
             }
         }
-
-        guard !channelsToStart.isEmpty else {
-            isPlaying = false
-            return
-        }
-
-        // Un solo istante di partenza per tutti i player.
-        let startHostTime = mach_absolute_time()
-            + AVAudioTime.hostTime(forSeconds: 0.20)
-
-        for channel in channelsToStart {
-            channel.startAtHostTime(startHostTime)
-        }
-
-        isPlaying = true
     }
 
-    func loadStem(at index: Int, url: URL) {
+    private func resumeFromPauseSynchronously() {
+        PerfLogger.shared.withContext("playAll(resume)") {
+            let t0 = HostTimeClock.nowTicks()
+            startEngine()
+
+            guard engine.isRunning,
+                  hasValidOutputFormat() else {
+                isPlaying = false
+                updateTransportLEDs()
+                return
+            }
+
+            let readyChannels = ensureChannelsReadyForPlayback(channels)
+            let t1 = HostTimeClock.nowTicks()
+
+            var channelsToResume: [AudioChannelStrip] = []
+            for channel in readyChannels {
+                if channel.prepareResumeFromPause() {
+                    channelsToResume.append(channel)
+                }
+            }
+            let t2 = HostTimeClock.nowTicks()
+
+            guard !channelsToResume.isEmpty else {
+                isPlaying = false
+                updateTransportLEDs()
+                return
+            }
+
+            let startHostTime = mach_absolute_time()
+                + AVAudioTime.hostTime(forSeconds: 0.12)
+
+            for channel in channelsToResume {
+                channel.startAtHostTime(startHostTime)
+            }
+            let t3 = HostTimeClock.nowTicks()
+
+            isPlaying = true
+            updateTransportLEDs()
+            let t4 = HostTimeClock.nowTicks()
+
+            let totalMs = HostTimeClock.milliseconds(from: t0, to: t4)
+            if totalMs >= 40.0 {
+                PerfLogger.shared.log(String(
+                    format: "[PERF PLAY] resume ch=%d total=%.1fms (ready=%.1f prep=%.1f play=%.1f ui=%.1f)",
+                    channelsToResume.count,
+                    totalMs,
+                    HostTimeClock.milliseconds(from: t0, to: t1),
+                    HostTimeClock.milliseconds(from: t1, to: t2),
+                    HostTimeClock.milliseconds(from: t2, to: t3),
+                    HostTimeClock.milliseconds(from: t3, to: t4)
+                ))
+            }
+        }
+    }
+
+    func loadSingleChannelFile(at index: Int, url: URL) {
         guard index >= 0 && index < min(6, channels.count) else {
             return
         }
 
+        let wasPlaying = isPlaying
+        channels[index].configureTrackShift(
+            beats: channels[index].trackShiftBeats,
+            bpm: activePackBPM
+        )
         channels[index].loadFile(
             url: url,
-            loop: true,
-            autoPlay: false
+            loop: channels[index].isLooping,
+            autoPlay: false,
+            initialTrimSeconds: activePackTrimSeconds
         )
+        refreshHasLoadedStemState()
+
+        if wasPlaying && ensureChannelReady(channels[index]) {
+            channels[index].startAtHostTime(mach_absolute_time())
+        }
+    }
+
+    func loadStem(at index: Int, url: URL) {
+        loadSingleChannelFile(at: index, url: url)
     }
 
     func playAll() {
-        startLoadedChannelsSynchronously()
-    }
-
-    func stopAll() {
-        for channel in channels {
-            channel.player.stop()
-        }
-
-        isPlaying = false
-    }
-
-    func handleRightArrow() {
-        if !isPlaying {
-            playAll()
-
-        } else if !availablePacks.isEmpty {
-            let nextIndex = (
-                highlightedPackIndex + 1
-            ) % availablePacks.count
-
-            loadStemPack(
-                at: nextIndex,
-                autoPlay: true
-            )
-        }
-    }
-
-    func handleLeftArrow() {
-        let now = Date()
-
-        let isDoubleTap = lastLeftArrowTime.map {
-            now.timeIntervalSince($0) <= doublePressThreshold
-        } ?? false
-
-        lastLeftArrowTime = now
-
-        if isDoubleTap && !availablePacks.isEmpty {
-            let prevIndex = (
-                highlightedPackIndex - 1 + availablePacks.count
-            ) % availablePacks.count
-
-            loadStemPack(
-                at: prevIndex,
-                autoPlay: true
-            )
+        if channels.contains(where: { $0.hasPausedPosition }) {
+            resumeFromPauseSynchronously()
         } else {
             startLoadedChannelsSynchronously()
         }
+    }
+
+    func pauseAll() {
+        PerfLogger.shared.withContext("pauseAll") {
+            let pauseHostTime = mach_absolute_time()
+            for channel in channels {
+                channel.pausePlayback(atHostTime: pauseHostTime)
+            }
+
+            isPlaying = false
+            updateTransportLEDs()
+        }
+    }
+
+    func togglePlayPause() {
+        if isPlaying {
+            pauseAll()
+        } else {
+            playAll()
+        }
+    }
+
+    func restartTrack() {
+        PerfLogger.shared.withContext("restartTrack") {
+            let shouldKeepPlaying = isPlaying
+
+            for channel in channels {
+                channel.clearPausedPosition()
+            }
+
+            if shouldKeepPlaying {
+                startLoadedChannelsSynchronously()
+            } else {
+                isPlaying = false
+                updateTransportLEDs()
+            }
+        }
+    }
+
+    func stopAll() {
+        PerfLogger.shared.withContext("stopAll") {
+            for channel in channels {
+                channel.clearPausedPosition()
+            }
+
+            isPlaying = false
+            updateTransportLEDs()
+        }
+    }
+
+    func handleRightArrow() {
+        togglePlayPause()
+    }
+
+    func handleLeftArrow() {
+        restartTrack()
     }
 
     // MARK: - CoreMIDI (Novation Launch Control XL)
@@ -1841,7 +6066,10 @@ class LiveStemBackend: ObservableObject {
             &midiClient
         ) { [weak self] notification in
             if notification.pointee.messageID == .msgSetupChanged {
-                self?.connectAllMIDISources()
+                DispatchQueue.main.async {
+                    self?.connectAllMIDISources()
+                    self?.refreshMIDIDestination()
+                }
             }
         }
 
@@ -1868,15 +6096,20 @@ class LiveStemBackend: ObservableObject {
     }
 
     private func connectAllMIDISources() {
-        let sourceCount = MIDIGetNumberOfSources()
+        guard midiInputPort != 0 else { return }
 
-        print("[MIDI] Sorgenti trovate: \(sourceCount)")
+        let sourceCount = MIDIGetNumberOfSources()
+        var currentSources = Set<MIDIEndpointRef>()
 
         for i in 0..<sourceCount {
             let src = MIDIGetSource(i)
+            currentSources.insert(src)
+
+            if connectedMIDISources.contains(src) {
+                continue
+            }
 
             var nameRef: Unmanaged<CFString>?
-
             MIDIObjectGetStringProperty(
                 src,
                 kMIDIPropertyDisplayName,
@@ -1886,55 +6119,209 @@ class LiveStemBackend: ObservableObject {
             let name = (nameRef?.takeRetainedValue() as String?) ??
                 "Sorgente \(i)"
 
-            MIDIPortConnectSource(
+            let status = MIDIPortConnectSource(
                 midiInputPort,
                 src,
                 nil
             )
 
-            print("[MIDI] Connesso a: \(name)")
+            if status == noErr {
+                connectedMIDISources.insert(src)
+                print("[MIDI] Connesso a: \(name)")
+            } else {
+                print("[MIDI ERROR] Connessione a \(name) fallita: \(status)")
+            }
+        }
+
+        let removedSources = connectedMIDISources.subtracting(currentSources)
+        for staleSource in removedSources {
+            MIDIPortDisconnectSource(midiInputPort, staleSource)
+            connectedMIDISources.remove(staleSource)
+        }
+    }
+
+    private func isContinuousMIDICC(_ type: UInt8, number: UInt8) -> Bool {
+        guard type == 0xB0 else { return false }
+        switch number {
+        case 13...20, 29...36, 49...56, 77...84:
+            return true
+        default:
+            return false
         }
     }
 
     private func handleMIDIPacketList(
         _ packetList: UnsafePointer<MIDIPacketList>
     ) {
-        var packet = packetList.pointee.packet
+        let arrivalTicks = HostTimeClock.nowTicks()
+        let numPackets = packetList.pointee.numPackets
+        guard numPackets > 0 else { return }
 
-        for _ in 0..<packetList.pointee.numPackets {
-            let bytes = Mirror(reflecting: packet.data)
-                .children
-                .prefix(Int(packet.length))
-                .compactMap { $0.value as? UInt8 }
+        let align = MemoryLayout<MIDIPacket>.alignment
+        let packetOffset = (MemoryLayout<UInt32>.size + align - 1) & ~(align - 1)
 
-            parseMIDIBytes(bytes)
-            packet = MIDIPacketNext(&packet).pointee
+        var packetPtr = UnsafeMutablePointer<MIDIPacket>(
+            mutating: UnsafeRawPointer(packetList)
+                .advanced(by: packetOffset)
+                .assumingMemoryBound(to: MIDIPacket.self)
+        )
+
+        var parsedMessages: [(type: UInt8, number: UInt8, value: UInt8)] = []
+        parsedMessages.reserveCapacity(Int(numPackets))
+
+        for _ in 0..<numPackets {
+            let packetLength = Int(packetPtr.pointee.length)
+
+            withUnsafeBytes(of: packetPtr.pointee.data) { rawData in
+                let count = min(packetLength, rawData.count)
+                parseMIDIBytes(rawData, count: count, into: &parsedMessages)
+            }
+
+            packetPtr = MIDIPacketNext(packetPtr)
+        }
+
+        guard !parsedMessages.isEmpty else { return }
+
+        var shouldScheduleDrain = false
+        midiPendingLock.lock()
+        if pendingMIDIFirstArrivalTicks == 0 {
+            pendingMIDIFirstArrivalTicks = arrivalTicks
+        }
+        pendingMIDIIncomingCount += parsedMessages.count
+
+        for msg in parsedMessages {
+            if isContinuousMIDICC(msg.type, number: msg.number) {
+                let key = (UInt16(msg.type) << 8) | UInt16(msg.number)
+                if pendingContinuousCCValues[key] == nil {
+                    pendingContinuousCCOrder.append(key)
+                }
+                pendingContinuousCCValues[key] = msg.value
+            } else {
+                pendingDiscreteMIDI.append((msg.type, msg.number, msg.value, arrivalTicks))
+            }
+        }
+
+        if !isMIDIDrainScheduled {
+            isMIDIDrainScheduled = true
+            shouldScheduleDrain = true
+        }
+        midiPendingLock.unlock()
+
+        if shouldScheduleDrain {
+            DispatchQueue.main.async { [weak self] in
+                self?.drainPendingMIDIMessages()
+            }
         }
     }
 
-    private func parseMIDIBytes(_ bytes: [UInt8]) {
+    private func drainPendingMIDIMessages() {
+        PerfLogger.shared.withContext("MIDI") {
+            midiPendingLock.lock()
+            let discrete = pendingDiscreteMIDI
+            let ccOrder = pendingContinuousCCOrder
+            let ccValues = pendingContinuousCCValues
+            let firstArrival = pendingMIDIFirstArrivalTicks
+            let incomingCount = pendingMIDIIncomingCount
+
+            pendingDiscreteMIDI.removeAll(keepingCapacity: true)
+            pendingContinuousCCOrder.removeAll(keepingCapacity: true)
+            pendingContinuousCCValues.removeAll(keepingCapacity: true)
+            pendingMIDIFirstArrivalTicks = 0
+            pendingMIDIIncomingCount = 0
+            isMIDIDrainScheduled = false
+            midiPendingLock.unlock()
+
+            let appliedCount = discrete.count + ccOrder.count
+            guard appliedCount > 0 else { return }
+
+            let mainStartTicks = HostTimeClock.nowTicks()
+            let queueDelayMs = firstArrival != 0
+                ? HostTimeClock.milliseconds(from: firstArrival, to: mainStartTicks)
+                : 0.0
+
+            var lastMsg: (type: UInt8, number: UInt8, value: UInt8) = (0, 0, 0)
+
+            for msg in discrete {
+                lastMsg = (msg.type, msg.number, msg.value)
+                dispatchMIDIMessage(
+                    type: msg.type,
+                    number: msg.number,
+                    value: msg.value,
+                    arrivalTicks: msg.arrivalTicks
+                )
+            }
+
+            for key in ccOrder {
+                guard let val = ccValues[key] else { continue }
+                let type = UInt8((key >> 8) & 0xFF)
+                let number = UInt8(key & 0xFF)
+                lastMsg = (type, number, val)
+                dispatchMIDIMessage(
+                    type: type,
+                    number: number,
+                    value: val
+                )
+            }
+
+            let execMs = HostTimeClock.milliseconds(from: mainStartTicks)
+            if queueDelayMs >= 120.0 || execMs >= 15.0 {
+                PerfLogger.shared.log(String(
+                    format: "[LAG MIDI] queueDelay=%.1fms exec=%.1fms in=%d applied=%d last=0x%02X/%d/%d",
+                    queueDelayMs,
+                    execMs,
+                    incomingCount,
+                    appliedCount,
+                    lastMsg.type,
+                    lastMsg.number,
+                    lastMsg.value
+                ))
+            }
+        }
+    }
+
+    private func parseMIDIBytes(
+        _ bytes: UnsafeRawBufferPointer,
+        count: Int,
+        into messages: inout [(type: UInt8, number: UInt8, value: UInt8)]
+    ) {
         var index = 0
 
-        while index + 2 < bytes.count {
+        while index < count {
             let status = bytes[index]
-            let msgType = status & 0xF0
-            let data1 = bytes[index + 1]
-            let data2 = bytes[index + 2]
 
-            if msgType == 0xB0 ||
-               msgType == 0x90 ||
-               msgType == 0x80 {
-
-                DispatchQueue.main.async { [weak self] in
-                    self?.dispatchMIDIMessage(
-                        type: msgType,
-                        number: data1,
-                        value: data2
-                    )
+            // Messaggi SysEx: salta fino a 0xF7 o fine pacchetto.
+            if status == 0xF0 {
+                index += 1
+                while index < count && bytes[index] != 0xF7 {
+                    index += 1
                 }
+                if index < count {
+                    index += 1
+                }
+                continue
+            }
 
+            // Messaggi Real-Time single-byte (0xF8...0xFF)
+            if status >= 0xF8 {
+                index += 1
+                continue
+            }
+
+            let msgType = status & 0xF0
+
+            // Messaggi a 2 byte (Program Change, Channel Pressure)
+            if msgType == 0xC0 || msgType == 0xD0 {
+                index += 2
+                continue
+            }
+
+            // Messaggi a 3 byte (Note Off, Note On, Poly Pressure, CC, Pitch Bend)
+            if (msgType == 0x80 || msgType == 0x90 || msgType == 0xA0 || msgType == 0xB0 || msgType == 0xE0),
+               index + 2 < count {
+                if msgType == 0xB0 || msgType == 0x90 || msgType == 0x80 {
+                    messages.append((msgType, bytes[index + 1], bytes[index + 2]))
+                }
                 index += 3
-
             } else {
                 index += 1
             }
@@ -1944,16 +6331,19 @@ class LiveStemBackend: ObservableObject {
     private func dispatchMIDIMessage(
         type: UInt8,
         number: UInt8,
-        value: UInt8
+        value: UInt8,
+        arrivalTicks: UInt64 = HostTimeClock.nowTicks()
     ) {
-        print(
-            String(
-                format: "[MIDI IN] type=0x%02X num=%d val=%d",
-                type,
-                number,
-                value
+        if !isContinuousMIDICC(type, number: number) {
+            print(
+                String(
+                    format: "[MIDI IN] type=0x%02X num=%d val=%d",
+                    type,
+                    number,
+                    value
+                )
             )
-        )
+        }
 
         let row1Aux2CC: [UInt8] =
             [13, 14, 15, 16, 17, 18, 19, 20]
@@ -1980,25 +6370,26 @@ class LiveStemBackend: ObservableObject {
 
             if let ch = row1Aux2CC.firstIndex(of: number),
                ch < channels.count {
-                channels[ch].aux2Value = norm * 100.0
+                channels[ch].setAux2FromMIDI(norm * 100.0)
                 return
             }
 
             if let ch = row2Aux1CC.firstIndex(of: number),
                ch < channels.count {
-                channels[ch].aux1Value = norm * 100.0
+                let maxVal = (ch == 7) ? 1000.0 : 100.0
+                channels[ch].setAux1FromMIDI(norm * maxVal)
                 return
             }
 
             if let ch = row3FilterCC.firstIndex(of: number),
                ch < channels.count {
-                channels[ch].filterValue = norm * 100.0
+                channels[ch].setFilterFromMIDI(norm * 100.0)
                 return
             }
 
             if let ch = faderCC.firstIndex(of: number),
                ch < channels.count {
-                channels[ch].faderVolume = Float(norm)
+                channels[ch].setFaderFromMIDI(Float(norm))
                 return
             }
 
@@ -2070,6 +6461,12 @@ class LiveStemBackend: ObservableObject {
             loadHighlightedPack(autoPlay: false)
             return
         }
+
+        // Pulsante Solo (N107) -> Tap Tempo.
+        if number == 107 {
+            tapBPMTempo(atHostTime: arrivalTicks)
+            return
+        }
     }
 
     // MARK: - Osservazione stati canali
@@ -2106,49 +6503,590 @@ class LiveStemBackend: ObservableObject {
                 }
                 .store(in: &channelStateSubscriptions)
 
-            if channel.index >= 6 {
-                channel.$faderVolume
-                    .dropFirst()
-                    .sink { [weak self, weak channel] _ in
-                        guard let self = self,
-                              let channel = channel else {
-                            return
-                        }
-
-                        self.updateReturnFader(channel)
+            if channel.index == 7 {
+                channel.onAux1ValueChanged = { [weak self] newValue in
+                    guard let self = self,
+                          !self.isSyncingAux2PluginKnobs else {
+                        return
                     }
-                    .store(in: &channelStateSubscriptions)
+                    self.applyChannel8KnobToAux2Time(newValue)
+                }
 
-                channel.$filterValue
-                    .dropFirst()
-                    .sink { [weak self, weak channel] _ in
-                        guard let self = self,
-                              let channel = channel else {
-                            return
-                        }
-
-                        self.updateReturnFader(channel)
+                channel.onAux2ValueChanged = { [weak self] newValue in
+                    guard let self = self,
+                          !self.isSyncingAux2PluginKnobs else {
+                        return
                     }
-                    .store(in: &channelStateSubscriptions)
+                    self.applyChannel8KnobToAux2Feedback(newValue)
+                }
             }
+
+            if channel.index < 6 {
+                channel.onPlaybackReachedEnd = { [weak self] in
+                    self?.handleChannelPlaybackEnded()
+                }
+            }
+        }
+    }
+
+    private func handleChannelPlaybackEnded() {
+        guard isPlaying else { return }
+        if !channels.contains(where: { $0.isPlaybackActive }) {
+            stopAll()
+        }
+    }
+
+    // MARK: - CH8 Knobs -> AUX2 (J37 Time / Feedback)
+
+    private func clearAux2ParameterObserver() {
+        if let tree = aux2ObservedParameterTree,
+           let token = aux2ParameterObserverToken {
+            tree.removeParameterObserver(token)
+        }
+        aux2ObservedParameterTree = nil
+        aux2ParameterObserverToken = nil
+        lastControllerAux2TimeWriteTicks = 0
+        lastControllerAux2FeedbackWriteTicks = 0
+    }
+
+    private func bestDelayTimeParameter(in params: [AUParameter]) -> AUParameter? {
+        let excludedTokens = [
+            "sync", "bpm", "note", "mode", "type", "link",
+            "bypass", "flutter", "wow", "speed", "level",
+            "gain", "mix", "wet", "dry", "hp", "lp",
+            "highpass", "lowpass", "saturation", "sat",
+            "noise", "hiss", "model", "formula", "bias",
+            "feedback", "fdbk", "fbk", "ping", "mute", "enable"
+        ]
+
+        var best: (param: AUParameter, score: Int)?
+
+        for param in params {
+            guard param.maxValue > param.minValue else { continue }
+            let name = param.displayName.lowercased()
+            let ident = param.identifier.lowercased()
+            let combined = "\(name) \(ident)"
+
+            if excludedTokens.contains(where: { combined.contains($0) }) {
+                continue
+            }
+
+            var score = 0
+            if name == "delay time" || ident == "delay time" {
+                score = 100
+            } else if combined.contains("delay") && combined.contains("time") {
+                score = 90
+            } else if name == "time" || ident == "time" {
+                score = 75
+            } else if combined.contains("delay") {
+                score = 60
+            } else if combined.contains("time") {
+                score = 45
+            }
+
+            guard score > 0 else { continue }
+            if param.flags.contains(.flag_IsWritable) {
+                score += 10
+            }
+            if param.unit == .milliseconds || param.unit == .seconds {
+                score += 5
+            }
+
+            if best == nil || score > best!.score {
+                best = (param, score)
+            }
+        }
+
+        return best?.param
+    }
+
+    private func bestFeedbackParameter(
+        in params: [AUParameter],
+        excluding excludedParam: AUParameter?
+    ) -> AUParameter? {
+        let excludedTokens = [
+            "hp", "lp", "highpass", "lowpass", "freq",
+            "filter", "eq", "mode", "type", "bypass",
+            "link", "sync", "mute", "enable"
+        ]
+
+        var best: (param: AUParameter, score: Int)?
+
+        for param in params {
+            if let excludedParam = excludedParam,
+               param.address == excludedParam.address {
+                continue
+            }
+            guard param.maxValue > param.minValue else { continue }
+
+            let name = param.displayName.lowercased()
+            let ident = param.identifier.lowercased()
+            let combined = "\(name) \(ident)"
+
+            if excludedTokens.contains(where: { combined.contains($0) }) {
+                continue
+            }
+
+            var score = 0
+            if name == "feedback" || ident == "feedback" {
+                score = 100
+            } else if name == "delay feedback" || ident == "delay feedback" {
+                score = 95
+            } else if combined.contains("feedback") {
+                score = 85
+            } else if combined.contains("fdbk") || combined.contains("fbk") {
+                score = 75
+            } else if combined.contains("regen") || combined.contains("repeat") {
+                score = 60
+            }
+
+            guard score > 0 else { continue }
+            if param.flags.contains(.flag_IsWritable) {
+                score += 10
+            }
+
+            if best == nil || score > best!.score {
+                best = (param, score)
+            }
+        }
+
+        return best?.param
+    }
+
+    private func refreshAux2ParameterBindings() {
+        clearAux2ParameterObserver()
+        aux2TimeParameter = nil
+        aux2FeedbackParameter = nil
+        aux2TimeBounds = (0.0, 1.0)
+        aux2TimeCurve = []
+
+        guard let plugin = aux2CustomFXNode,
+              let tree = plugin.auAudioUnit.parameterTree else {
+            syncChannel8KnobsFromAux2Parameters()
+            return
+        }
+
+        let allParams = tree.allParameters
+
+        let timeParam = bestDelayTimeParameter(in: allParams)
+        let fbkParam = bestFeedbackParameter(in: allParams, excluding: timeParam)
+
+        aux2TimeParameter = timeParam
+        aux2FeedbackParameter = fbkParam
+
+        if let timeParam = timeParam {
+            calibrateAux2TimeCurve(for: timeParam)
+        }
+
+        print("[CH8 -> AUX2] Time='\(timeParam?.displayName ?? "nessuno")', Feedback='\(fbkParam?.displayName ?? "nessuno")'")
+
+        if timeParam != nil || fbkParam != nil {
+            let timeAddress = timeParam?.address
+            let fbkAddress = fbkParam?.address
+
+            aux2ObservedParameterTree = tree
+            aux2ParameterObserverToken = tree.token(byAddingParameterObserver: { [weak self] address, _ in
+                guard address == timeAddress || address == fbkAddress else {
+                    return
+                }
+                let callbackTicks = HostTimeClock.nowTicks()
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    let delayMs = HostTimeClock.milliseconds(from: callbackTicks)
+                    let nowTicks = HostTimeClock.nowTicks()
+                    if self.aux2ObserverWindowStartTicks == 0 {
+                        self.aux2ObserverWindowStartTicks = nowTicks
+                    }
+                    self.aux2ObserverBurstCount += 1
+                    let winMs = HostTimeClock.milliseconds(from: self.aux2ObserverWindowStartTicks, to: nowTicks)
+                    if delayMs >= 120.0 {
+                        PerfLogger.shared.log(String(format: "[LAG AUX2] observer->main delay=%.1f ms", delayMs))
+                    }
+                    if winMs >= 500.0 {
+                        if self.aux2ObserverBurstCount >= 80 {
+                            PerfLogger.shared.log(String(
+                                format: "[PERF AUX2] parameterObserver burst=%d in %.0f ms",
+                                self.aux2ObserverBurstCount,
+                                winMs
+                            ))
+                        }
+                        self.aux2ObserverWindowStartTicks = nowTicks
+                        self.aux2ObserverBurstCount = 0
+                    }
+
+                    self.syncChannel8KnobsFromAux2Parameters()
+                }
+            })
+        }
+
+        syncChannel8KnobsFromAux2Parameters()
+    }
+
+    private func formattedDisplayValue(for param: AUParameter, at value: Float) -> String {
+        var v: AUValue = value
+        return param.string(fromValue: &v)
+    }
+
+    private func parseMilliseconds(from rawString: String, param: AUParameter) -> Float? {
+        let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/") else {
+            return nil
+        }
+
+        let lower = trimmed.lowercased()
+        let hasExplicitMs = lower.contains("ms")
+        let hasExplicitSec = !hasExplicitMs && lower.contains("s")
+
+        var rawToken = ""
+        var started = false
+        for ch in trimmed {
+            if ch.isNumber || ch == "." || ch == "," || (ch == "-" && !started) {
+                rawToken.append(ch)
+                started = true
+            } else if started {
+                break
+            }
+        }
+
+        guard !rawToken.isEmpty else { return nil }
+
+        var normalizedToken = rawToken
+        if normalizedToken.contains(",") && normalizedToken.contains(".") {
+            normalizedToken = normalizedToken.replacingOccurrences(of: ",", with: "")
+        } else if let commaIdx = normalizedToken.lastIndex(of: ",") {
+            let afterCount = normalizedToken.distance(from: commaIdx, to: normalizedToken.endIndex) - 1
+            if afterCount == 3 && !normalizedToken.hasPrefix("0,") {
+                normalizedToken = normalizedToken.replacingOccurrences(of: ",", with: "")
+            } else {
+                normalizedToken = normalizedToken.replacingOccurrences(of: ",", with: ".")
+            }
+        }
+
+        guard let numeric = Float(normalizedToken), numeric.isFinite else {
+            return nil
+        }
+
+        if hasExplicitMs {
+            return numeric
+        }
+        if hasExplicitSec {
+            return numeric * 1000.0
+        }
+
+        let unitIsSeconds = (param.unit == .seconds)
+            || (param.unitName?.lowercased().hasPrefix("s") == true)
+        if unitIsSeconds && abs(numeric) <= 20.0 {
+            return numeric * 1000.0
+        }
+
+        return numeric
+    }
+
+    private func fallbackEffectiveTimeRange(for param: AUParameter) -> (min: Float, max: Float) {
+        let rawMin = param.minValue
+        let rawMax = param.maxValue
+        guard rawMax > rawMin else {
+            return (rawMin, rawMax)
+        }
+
+        if rawMax > 1000.0 {
+            let low = min(rawMin, 1000.0)
+            return (low, 1000.0)
+        }
+
+        let unitIsSeconds = (param.unit == .seconds)
+            || (param.unitName?.lowercased().hasPrefix("s") == true)
+        if unitIsSeconds || (rawMin >= 0.0 && rawMax > 1.0 && rawMax <= 10.0) {
+            let cappedMax = min(rawMax, 1.0)
+            return (min(rawMin, cappedMax), max(rawMin, cappedMax))
+        }
+
+        return (rawMin, rawMax)
+    }
+
+    private func calibrateAux2TimeCurve(for param: AUParameter) {
+        let rawMin = param.minValue
+        let rawMax = param.maxValue
+        aux2TimeCurve = []
+
+        guard rawMax > rawMin else {
+            aux2TimeBounds = (rawMin, rawMax)
+            return
+        }
+
+        let minText = formattedDisplayValue(for: param, at: rawMin)
+        let maxText = formattedDisplayValue(for: param, at: rawMax)
+        let parsedMinMs = parseMilliseconds(from: minText, param: param)
+        let parsedMaxMs = parseMilliseconds(from: maxText, param: param)
+
+        var effectiveMax = rawMax
+
+        if let minMs = parsedMinMs, let maxMs = parsedMaxMs, maxMs > minMs {
+            if maxMs > 1000.0 {
+                if minMs >= 1000.0 {
+                    effectiveMax = rawMin
+                } else {
+                    var lo = rawMin
+                    var hi = rawMax
+                    for _ in 0..<24 {
+                        let mid = 0.5 * (lo + hi)
+                        let midText = formattedDisplayValue(for: param, at: mid)
+                        guard let midMs = parseMilliseconds(from: midText, param: param) else {
+                            break
+                        }
+                        if midMs <= 1000.0 {
+                            lo = mid
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    effectiveMax = lo
+                }
+            }
+            aux2TimeBounds = (min: rawMin, max: effectiveMax)
+        } else {
+            aux2TimeBounds = fallbackEffectiveTimeRange(for: param)
+            effectiveMax = aux2TimeBounds.max
+        }
+
+        let span = effectiveMax - rawMin
+        if span > 0, parsedMinMs != nil {
+            let steps = 24
+            var points: [(auValue: Float, ms: Float)] = []
+            points.reserveCapacity(steps + 1)
+            var valid = true
+            var lastMs: Float = -Float.greatestFiniteMagnitude
+
+            for i in 0...steps {
+                let t = Float(i) / Float(steps)
+                let auVal = (i == steps) ? effectiveMax : (rawMin + t * span)
+                let text = formattedDisplayValue(for: param, at: auVal)
+                guard let ms = parseMilliseconds(from: text, param: param), ms >= lastMs - 0.01 else {
+                    valid = false
+                    break
+                }
+                let clampedMs = min(1000.0, max(lastMs, ms))
+                points.append((auValue: auVal, ms: clampedMs))
+                lastMs = clampedMs
+            }
+
+            if valid,
+               let first = points.first,
+               let last = points.last,
+               last.ms > first.ms {
+                aux2TimeCurve = points
+            }
+        }
+
+        let effectiveMaxText = formattedDisplayValue(for: param, at: aux2TimeBounds.max)
+        print("[CH8 -> AUX2] Time='\(param.displayName)' raw=\(rawMin)...\(rawMax) unit=\(param.unit.rawValue)(\(param.unitName ?? "")) display='\(minText)'...'\(maxText)' -> calibrated=\(aux2TimeBounds.min)...\(aux2TimeBounds.max) ('\(minText)'...'\(effectiveMaxText)') curvePts=\(aux2TimeCurve.count)")
+    }
+
+    private func normalizedKnobValue(for param: AUParameter) -> Double {
+        let span = param.maxValue - param.minValue
+        guard span > 0 else { return 0.0 }
+        let ratio = Double((param.value - param.minValue) / span)
+        return min(100.0, max(0.0, ratio * 100.0))
+    }
+
+    private func normalizedTimeKnobValue(for param: AUParameter) -> Double {
+        if let first = aux2TimeCurve.first, let last = aux2TimeCurve.last {
+            let val = param.value
+            if val <= first.auValue { return 0.0 }
+            if val >= last.auValue { return 1000.0 }
+
+            for idx in 0..<(aux2TimeCurve.count - 1) {
+                let p0 = aux2TimeCurve[idx]
+                let p1 = aux2TimeCurve[idx + 1]
+                if val <= p1.auValue {
+                    let segSpan = p1.auValue - p0.auValue
+                    let frac = segSpan > 0 ? (val - p0.auValue) / segSpan : 0.0
+                    let ms = p0.ms + frac * (p1.ms - p0.ms)
+                    return min(1000.0, max(0.0, Double(ms)))
+                }
+            }
+            return 1000.0
+        }
+
+        let span = aux2TimeBounds.max - aux2TimeBounds.min
+        guard span > 0 else { return 0.0 }
+        let ratio = Double((param.value - aux2TimeBounds.min) / span)
+        return min(1000.0, max(0.0, ratio * 1000.0))
+    }
+
+    private func syncChannel8KnobsFromAux2Parameters() {
+        guard channels.count > 7 else { return }
+        let ch8 = channels[7]
+
+        isSyncingAux2PluginKnobs = true
+        defer { isSyncingAux2PluginKnobs = false }
+
+        let canSyncTime = lastControllerAux2TimeWriteTicks == 0 ||
+            HostTimeClock.milliseconds(from: lastControllerAux2TimeWriteTicks) >= 200.0
+        let canSyncFeedback = lastControllerAux2FeedbackWriteTicks == 0 ||
+            HostTimeClock.milliseconds(from: lastControllerAux2FeedbackWriteTicks) >= 200.0
+
+        if aux2CustomFXNode != nil {
+            if canSyncTime, let timeParam = aux2TimeParameter {
+                let target = normalizedTimeKnobValue(for: timeParam)
+                if abs(ch8.aux1Value - target) > 0.5 {
+                    ch8.aux1Value = target
+                }
+            }
+            if canSyncFeedback, let fbkParam = aux2FeedbackParameter {
+                let target = normalizedKnobValue(for: fbkParam)
+                if abs(ch8.aux2Value - target) > 0.1 {
+                    ch8.aux2Value = target
+                }
+            }
+        } else if aux2EffectType == .delay {
+            let timeNorm = min(1000.0, max(0.0, aux2DelayTime * 1000.0))
+            let fbkNorm = min(100.0, max(0.0, Double(aux2DelayFeedback) / 0.95))
+            if canSyncTime && abs(ch8.aux1Value - timeNorm) > 0.5 {
+                ch8.aux1Value = timeNorm
+            }
+            if canSyncFeedback && abs(ch8.aux2Value - fbkNorm) > 0.1 {
+                ch8.aux2Value = fbkNorm
+            }
+        }
+    }
+
+    private func resolvedAux2TimeAUValue(
+        forMilliseconds milliseconds: Double,
+        parameter timeParam: AUParameter,
+        refineWithDisplayParsing: Bool
+    ) -> Float {
+        let clampedMs = Float(min(1000.0, max(0.0, milliseconds)))
+
+        if let first = aux2TimeCurve.first, let last = aux2TimeCurve.last {
+            if clampedMs <= first.ms {
+                return first.auValue
+            }
+            if clampedMs >= last.ms {
+                return last.auValue
+            }
+            for idx in 0..<(aux2TimeCurve.count - 1) {
+                let p0 = aux2TimeCurve[idx]
+                let p1 = aux2TimeCurve[idx + 1]
+                if clampedMs <= p1.ms {
+                    if refineWithDisplayParsing {
+                        var lo = p0.auValue
+                        var hi = p1.auValue
+                        var parsedOK = true
+                        for _ in 0..<20 {
+                            let mid = 0.5 * (lo + hi)
+                            let text = formattedDisplayValue(for: timeParam, at: mid)
+                            guard let midMs = parseMilliseconds(from: text, param: timeParam) else {
+                                parsedOK = false
+                                break
+                            }
+                            if midMs < clampedMs {
+                                lo = mid
+                            } else {
+                                hi = mid
+                            }
+                        }
+                        if parsedOK {
+                            return 0.5 * (lo + hi)
+                        }
+                    }
+
+                    let msSpan = p1.ms - p0.ms
+                    let frac = msSpan > 0 ? (clampedMs - p0.ms) / msSpan : 0.0
+                    return p0.auValue + frac * (p1.auValue - p0.auValue)
+                }
+            }
+            return last.auValue
+        }
+
+        let ratio = clampedMs / 1000.0
+        return aux2TimeBounds.min + ratio * (aux2TimeBounds.max - aux2TimeBounds.min)
+    }
+
+    private func applyDefaultDelayTempoToAux2(milliseconds: Double = 254.0) {
+        if let timeParam = aux2TimeParameter {
+            let target = resolvedAux2TimeAUValue(
+                forMilliseconds: milliseconds,
+                parameter: timeParam,
+                refineWithDisplayParsing: true
+            )
+            timeParam.setValue(target, originator: nil)
+            syncChannel8KnobsFromAux2Parameters()
+        } else if aux2CustomFXNode == nil && aux2EffectType == .delay {
+            aux2DelayTime = min(1.0, max(0.0, milliseconds / 1000.0))
+            syncChannel8KnobsFromAux2Parameters()
+        }
+    }
+
+    private func applyChannel8KnobToAux2Time(_ knobValue: Double) {
+        let startTicks = HostTimeClock.nowTicks()
+        lastControllerAux2TimeWriteTicks = startTicks
+
+        let clamped = min(1000.0, max(0.0, knobValue))
+        let ratio = Float(clamped / 1000.0)
+
+        if let timeParam = aux2TimeParameter {
+            let target = resolvedAux2TimeAUValue(
+                forMilliseconds: clamped,
+                parameter: timeParam,
+                refineWithDisplayParsing: false
+            )
+            timeParam.setValue(target, originator: aux2ParameterObserverToken)
+        } else if aux2CustomFXNode == nil && aux2EffectType == .delay {
+            aux2DelayTime = Double(ratio) * 1.0
+        }
+
+        let execMs = HostTimeClock.milliseconds(from: startTicks)
+        if execMs >= 8.0 {
+            PerfLogger.shared.log(String(format: "[LAG AUX2] setValue Time=%.2f ms (val=%.1f)", execMs, knobValue))
+        }
+    }
+
+    private func applyChannel8KnobToAux2Feedback(_ knobValue: Double) {
+        let startTicks = HostTimeClock.nowTicks()
+        lastControllerAux2FeedbackWriteTicks = startTicks
+
+        let clamped = min(100.0, max(0.0, knobValue))
+        let ratio = Float(clamped / 100.0)
+
+        if let fbkParam = aux2FeedbackParameter {
+            let target = fbkParam.minValue + ratio * (fbkParam.maxValue - fbkParam.minValue)
+            fbkParam.setValue(target, originator: aux2ParameterObserverToken)
+        } else if aux2CustomFXNode == nil && aux2EffectType == .delay {
+            aux2DelayFeedback = ratio * 95.0
+        }
+
+        let execMs = HostTimeClock.milliseconds(from: startTicks)
+        if execMs >= 8.0 {
+            PerfLogger.shared.log(String(format: "[LAG AUX2] setValue Feedback=%.2f ms (val=%.1f)", execMs, knobValue))
         }
     }
 
     // MARK: - MIDI Output e LED
 
     private func setupMIDIOutput() {
-        let status = MIDIOutputPortCreate(
-            midiClient,
-            "LiveStemPlayerOutput" as CFString,
-            &midiOutputPort
-        )
+        if midiOutputPort == 0 {
+            let status = MIDIOutputPortCreate(
+                midiClient,
+                "LiveStemPlayerOutput" as CFString,
+                &midiOutputPort
+            )
 
-        guard status == noErr else {
-            print("[MIDI ERROR] Output port: \(status)")
-            return
+            guard status == noErr else {
+                print("[MIDI ERROR] Output port: \(status)")
+                return
+            }
         }
 
+        refreshMIDIDestination()
+    }
+
+    private func refreshMIDIDestination() {
+        guard midiOutputPort != 0 else { return }
+
         let destinationCount = MIDIGetNumberOfDestinations()
+        var foundDestination: MIDIEndpointRef = 0
+        var foundName = ""
 
         for index in 0..<destinationCount {
             let destination = MIDIGetDestination(index)
@@ -2164,56 +7102,74 @@ class LiveStemBackend: ObservableObject {
             let name = (nameRef?.takeRetainedValue() as String?) ?? ""
 
             if name.localizedCaseInsensitiveContains("Launch Control XL") {
-                midiDestination = destination
-                print("[MIDI OUT] Connesso a: \(name)")
-                syncAllChannelLEDs()
-                return
+                foundDestination = destination
+                foundName = name
+                break
             }
         }
 
-        print("[MIDI OUT] Launch Control XL non trovato")
+        if foundDestination != 0 {
+            let changed = (midiDestination != foundDestination)
+            midiDestination = foundDestination
+            if changed {
+                print("[MIDI OUT] Connesso a: \(foundName)")
+                syncAllChannelLEDs()
+            }
+        } else {
+            if midiDestination != 0 {
+                print("[MIDI OUT] Launch Control XL disconnesso")
+            } else {
+                print("[MIDI OUT] Launch Control XL non trovato")
+            }
+            midiDestination = 0
+        }
     }
 
     private func sendLED(index: UInt8, value: UInt8) {
-        guard midiDestination != 0 else {
+        let port = midiOutputPort
+        let destination = midiDestination
+        let template = midiTemplate
+        guard port != 0, destination != 0 else {
             return
         }
 
-        var packetList = MIDIPacketList()
-        let packet = MIDIPacketListInit(&packetList)
+        midiOutputQueue.async {
+            var packetList = MIDIPacketList()
+            let packet = MIDIPacketListInit(&packetList)
 
-        let bytes: [UInt8] = [
-            0xF0, 0x00, 0x20, 0x29,
-            0x02, 0x11, 0x78,
-            midiTemplate,
-            index,
-            value,
-            0xF7
-        ]
+            let bytes: [UInt8] = [
+                0xF0, 0x00, 0x20, 0x29,
+                0x02, 0x11, 0x78,
+                template,
+                index,
+                value,
+                0xF7
+            ]
 
-        bytes.withUnsafeBufferPointer { buffer in
-            guard let baseAddress = buffer.baseAddress else {
-                return
+            bytes.withUnsafeBufferPointer { buffer in
+                guard let baseAddress = buffer.baseAddress else {
+                    return
+                }
+
+                MIDIPacketListAdd(
+                    &packetList,
+                    MemoryLayout<MIDIPacketList>.size,
+                    packet,
+                    0,
+                    bytes.count,
+                    baseAddress
+                )
             }
 
-            MIDIPacketListAdd(
-                &packetList,
-                MemoryLayout<MIDIPacketList>.size,
-                packet,
-                0,
-                bytes.count,
-                baseAddress
+            let status = MIDISend(
+                port,
+                destination,
+                &packetList
             )
-        }
 
-        let status = MIDISend(
-            midiOutputPort,
-            midiDestination,
-            &packetList
-        )
-
-        if status != noErr {
-            print("[MIDI ERROR] LED \(index): \(status)")
+            if status != noErr {
+                print("[MIDI ERROR] LED \(index): \(status)")
+            }
         }
     }
 
@@ -2251,9 +7207,19 @@ class LiveStemBackend: ObservableObject {
         )
     }
 
+    private func updateTransportLEDs() {
+        sendLED(index: 40, value: loadedPackURL != nil ? 15 : 13)
+        sendLED(index: 42, value: 63)
+        sendLED(index: 44, value: availablePacks.isEmpty ? 12 : 13)
+        sendLED(index: 45, value: availablePacks.isEmpty ? 12 : 13)
+        sendLED(index: 46, value: isPlaying ? 13 : 12)
+        sendLED(index: 47, value: isPlaying ? 15 : 13)
+    }
+
     private func syncAllChannelLEDs() {
         for channel in channels {
             updateChannelLEDs(channel)
         }
+        updateTransportLEDs()
     }
 }
