@@ -246,7 +246,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     // PRE-INSERT FX seriale in alto (compressori/dinamiche, freezato in Live-Set)
     @Published var isPreInsertActive: Bool = true {
         didSet {
-            applyPreInsertBypassState()
+            applyBypassOffMain(preInsertFXNode, bypass: !isPreInsertActive, slot: "PRE")
             onPreInsertParamsChanged?()
         }
     }
@@ -254,7 +254,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     // INSERT FX seriale sul Pad in basso (post-mute, pre-fader e pre-AUX, NON freezato)
     @Published var isInsertActive: Bool = false {
         didSet {
-            applyInsertBypassState()
+            applyBypassOffMain(insertFXNode, bypass: !isInsertActive, slot: "PAD")
         }
     }
 
@@ -491,6 +491,34 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
     func applyInsertBypassState() {
         insertFXNode?.auAudioUnit.shouldBypassEffect = !isInsertActive
+    }
+
+    /// Coda seriale per i toggle ON/BYP chiesti dall'utente (UI o MIDI).
+    /// shouldBypassEffect su plugin AUv2 (Waves, ecc.) puo' bloccare per
+    /// 100-200 ms (reset interno / lock col render thread): fuori dal main
+    /// thread la UI e i knob restano reattivi. L'ordine dei toggle resta
+    /// garantito dalla coda seriale.
+    private static let bypassQueue = DispatchQueue(
+        label: "com.livestemplayer.fxbypass",
+        qos: .userInitiated
+    )
+
+    private func applyBypassOffMain(_ node: AVAudioUnit?, bypass: Bool, slot: String) {
+        guard let unit = node?.auAudioUnit else { return }
+        let channelNumber = index + 1
+        Self.bypassQueue.async {
+            let start = HostTimeClock.nowTicks()
+            if unit.shouldBypassEffect != bypass {
+                unit.shouldBypassEffect = bypass
+            }
+            let ms = HostTimeClock.milliseconds(from: start)
+            if ms >= 20.0 {
+                PerfLogger.shared.log(String(
+                    format: "[PERF FX] CH%d %@ bypass=%@ in %.1f ms (fuori dal main thread)",
+                    channelNumber, slot, bypass ? "ON" : "OFF", ms
+                ))
+            }
+        }
     }
 
     func syncAudioNodeVolumes() {

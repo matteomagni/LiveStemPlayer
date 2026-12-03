@@ -160,20 +160,22 @@ struct HeaderView: View {
                 .foregroundColor(Color.secondary)
                 .padding(.horizontal, 3)
 
+            // In Live-Set i meter sono bloccati su PRE: lo switch è disabilitato.
             ForEach(MeterTapPoint.allCases, id: \.self) { point in
                 Button(action: {
                     self.backend.meterTapPoint = point
                 }) {
                     Text(point.displayName)
                         .font(.system(size: 9.5, weight: .bold))
-                        .foregroundColor(backend.meterTapPoint == point ? Color.white : Color.primary)
+                        .foregroundColor(backend.effectiveMeterTapPoint == point ? Color.white : Color.primary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
-                        .background(backend.meterTapPoint == point ? Color.green.opacity(0.8) : Color.clear)
+                        .background(backend.effectiveMeterTapPoint == point ? Color.green.opacity(0.8) : Color.clear)
                         .cornerRadius(4)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PlainButtonStyle())
+                .disabled(backend.operatingMode == .liveSet)
             }
         }
         .padding(3)

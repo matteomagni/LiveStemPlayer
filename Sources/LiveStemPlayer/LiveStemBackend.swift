@@ -961,9 +961,20 @@ class LiveStemBackend: ObservableObject {
         didSet {
             guard meterTapPoint != oldValue else { return }
             UserDefaults.standard.set(meterTapPoint.rawValue, forKey: Self.meterTapPointDefaultsKey)
-            for channel in channels {
-                channel.setMeterTapPoint(meterTapPoint)
-            }
+            applyEffectiveMeterTapPoint()
+        }
+    }
+
+    /// In Live-Set i meter di canale sono bloccati su PRE; in Prepare vale
+    /// la scelta PRE/POST dell'utente (che resta salvata).
+    var effectiveMeterTapPoint: MeterTapPoint {
+        operatingMode == .liveSet ? .pre : meterTapPoint
+    }
+
+    private func applyEffectiveMeterTapPoint() {
+        let point = effectiveMeterTapPoint
+        for channel in channels {
+            channel.setMeterTapPoint(point)
         }
     }
 
@@ -985,7 +996,12 @@ class LiveStemBackend: ObservableObject {
     @Published private(set) var stemPacksDirectoryError: String? = nil
     @Published private(set) var insertCleanupStatusMessage: String? = nil
     @Published private(set) var insertCleanupIsError: Bool = false
-    @Published private(set) var operatingMode: MixerOperatingMode = .prepare
+    @Published private(set) var operatingMode: MixerOperatingMode = .prepare {
+        didSet {
+            guard operatingMode != oldValue else { return }
+            applyEffectiveMeterTapPoint()
+        }
+    }
     @Published private(set) var isFreezingPack: Bool = false
     @Published private(set) var freezeStatusMessage: String? = nil
     @Published private(set) var hasUnfrozenPrepareChanges: Bool = false
@@ -1289,6 +1305,7 @@ class LiveStemBackend: ObservableObject {
     }
 
     func shutdown() {
+        persistMasterFX()
         if let activity = latencyCriticalActivity {
             ProcessInfo.processInfo.endActivity(activity)
             latencyCriticalActivity = nil
@@ -1356,7 +1373,11 @@ class LiveStemBackend: ObservableObject {
         aux2PluginLoadRequestID = aux2ReqID
 
         let startupPackGen = packLoadGeneration
-        let masterConfig = Self.defaultMasterConfig
+        // Master FX: l'ultimo salvato dall'app (anche "nessuno"); se non c'è
+        // ancora niente di salvato si usa il default L1+.
+        let persistedMaster = Self.loadPersistedMasterFX()
+        let masterConfig: FXSlotConfiguration? = persistedMaster.map { $0.config } ?? Self.defaultMasterConfig
+        let usesDefaultMaster = (persistedMaster == nil)
         let aux1Config = Self.defaultAux1Config
         let aux2Config = Self.defaultAux2Config
 
@@ -1406,6 +1427,7 @@ class LiveStemBackend: ObservableObject {
                 return
             }
 
+            self.isMasterStartupResolved = true
             let masterCanApply =
                 self.masterPluginLoadRequestID == masterReqID &&
                 self.masterFXNode == nil
@@ -1427,7 +1449,7 @@ class LiveStemBackend: ObservableObject {
                     candidate.pluginName,
                     inFmt,
                     outFmt,
-                    masterConfig.fullStateData
+                    masterConfig?.fullStateData
                 )
             } else if masterCanApply, let err = masterCandidate?.errorMessage {
                 print("[STARTUP FX] MASTER skip: \(err)")
@@ -1491,12 +1513,13 @@ class LiveStemBackend: ObservableObject {
                     self.masterFXOutputFormat = rM.3
                     self.masterPluginName = rM.1
                     self.masterPluginError = nil
-                    self.applyFullState(rM.4, to: rM.0)
-                    if let defaultDesc = Self.defaultMasterConfig.componentDescription,
+                    self.applyFullState(rM.4, to: rM.0, parameterValues: masterConfig?.parameterValues)
+                    if usesDefaultMaster,
+                       let defaultDesc = Self.defaultMasterConfig.componentDescription,
                        self.descriptorMatches(rM.0, defaultDesc) {
                         self.applyL1UltramaximizerCustomDefaults(to: rM.0)
                     }
-                    print("[STARTUP FX] MASTER default caricato: \(rM.1)")
+                    print("[STARTUP FX] MASTER \(usesDefaultMaster ? "default" : "salvato") caricato: \(rM.1)")
                 }
 
                 if let r1 = resolvedAux1 {
@@ -2164,7 +2187,7 @@ class LiveStemBackend: ObservableObject {
         // 8. Ricostruzione degli 8 canali e tap dB meter (canali + master post-FX stereo).
         for channel in channels {
             connectChannelGraph(channel)
-            channel.setMeterTapPoint(meterTapPoint)
+            channel.setMeterTapPoint(effectiveMeterTapPoint)
             channel.installMeterTap()
         }
         installMasterMeterTap()
@@ -2679,6 +2702,13 @@ class LiveStemBackend: ObservableObject {
         channel.insertLoadRequestID = UUID()
         pluginWindowManager.closeWindow(for: .channelInsert(index))
 
+        // In Prepare "Nessun effetto" sul PAD viene scritto subito nel
+        // metadata.json del pack caricato (anche se lo slot era già vuoto),
+        // così non torna il PAD salvato in precedenza.
+        if operatingMode == .prepare {
+            persistClearedChannelInsertToLoadedPack(at: index)
+        }
+
         guard channel.insertFXNode != nil || channel.insertPluginName != nil || channel.insertPluginError != nil else {
             return
         }
@@ -2694,6 +2724,52 @@ class LiveStemBackend: ObservableObject {
         }
 
         print("[CH\(index + 1) INSERT] Insert rimosso (bypass diretto).")
+    }
+
+    private func persistClearedChannelInsertToLoadedPack(at index: Int) {
+        guard let folderURL = loadedPackURL else { return }
+        let metaURL = folderURL.appendingPathComponent("metadata.json")
+        let packIndex = availablePacks.firstIndex { $0.folderURL == folderURL }
+
+        var metadata: StemPackMetadata
+        if let data = try? Data(contentsOf: metaURL),
+           let decoded = try? JSONDecoder().decode(StemPackMetadata.self, from: data) {
+            metadata = decoded
+        } else if let idx = packIndex {
+            metadata = availablePacks[idx].metadata
+        } else {
+            return
+        }
+
+        let slotCount = max(8, channels.count)
+        var inserts: [FXSlotConfiguration?]
+        if let existing = metadata.channelInsertFX {
+            inserts = existing
+        } else if let legacyPad = metadata.padFX {
+            // Schema vecchio: un PAD unico per CH1-6 -> esplicita per canale.
+            inserts = (0..<slotCount).map { $0 < 6 ? legacyPad : nil }
+        } else {
+            inserts = []
+        }
+        if inserts.count < slotCount {
+            inserts.append(contentsOf: [FXSlotConfiguration?](repeating: nil, count: slotCount - inserts.count))
+        }
+        inserts[index] = nil
+        metadata.padFX = nil
+        metadata.channelInsertFX = inserts
+
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(metadata)
+            try data.write(to: metaURL, options: .atomic)
+            if let idx = packIndex {
+                availablePacks[idx].metadata = metadata
+            }
+            print("[CH\(index + 1) INSERT] 'Nessun effetto' salvato in \(metaURL.path)")
+        } catch {
+            print("[CH\(index + 1) INSERT WARN] Impossibile salvare 'Nessun effetto': \(error.localizedDescription)")
+        }
     }
 
     func clearAllChannelInserts() {
@@ -3173,6 +3249,8 @@ class LiveStemBackend: ObservableObject {
         }
 
         print("[MASTER FX] Plugin installato: \(name)")
+        isMasterStartupResolved = true // scelta esplicita dell'utente
+        persistMasterFX()
     }
 
     func clearMasterPlugin() {
@@ -3194,6 +3272,67 @@ class LiveStemBackend: ObservableObject {
         }
 
         print("[MASTER FX] Master FX rimosso (bypass diretto).")
+        isMasterStartupResolved = true // scelta esplicita dell'utente
+        persistMasterFX()
+    }
+
+    // MARK: - Master FX persistente (impostazione dell'app, non dei pack)
+
+    private var isMasterStartupResolved = false
+
+    private struct PersistedMasterFX: Codable {
+        /// nil = nessun Master FX (bypass) scelto esplicitamente.
+        var config: FXSlotConfiguration?
+    }
+
+    private static var persistedMasterFXURL: URL? {
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return base
+            .appendingPathComponent("LiveStemPlayer", isDirectory: true)
+            .appendingPathComponent("master_fx.json")
+    }
+
+    private static func loadPersistedMasterFX() -> PersistedMasterFX? {
+        guard let url = persistedMasterFXURL,
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        do {
+            return try JSONDecoder().decode(PersistedMasterFX.self, from: data)
+        } catch {
+            print("[MASTER FX WARN] master_fx.json non leggibile, uso il default: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Salva Master FX corrente (plugin + stato + parametri). Chiamato quando
+    /// cambia il plugin, al "Salva" e alla chiusura dell'app, così anche le
+    /// modifiche fatte nella GUI del plugin vengono ricordate.
+    func persistMasterFX() {
+        // Finché il Master di avvio non è stato caricato, o se il plugin non
+        // si è potuto caricare, non sovrascrivere il file con "nessun FX".
+        guard isMasterStartupResolved,
+              !(masterFXNode == nil && masterPluginError != nil),
+              let url = Self.persistedMasterFXURL else { return }
+        let payload = PersistedMasterFX(
+            config: captureOptionalFXSlotConfiguration(
+                node: masterFXNode,
+                pluginName: masterPluginName
+            )
+        )
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(payload).write(to: url, options: .atomic)
+        } catch {
+            print("[MASTER FX WARN] Impossibile salvare master_fx.json: \(error.localizedDescription)")
+        }
     }
 
     func openMasterGUI(forceGeneric: Bool = false) {
@@ -4552,10 +4691,8 @@ class LiveStemBackend: ObservableObject {
                     pluginName: channel.insertPluginName
                 )
             },
-            masterFX: captureOptionalFXSlotConfiguration(
-                node: masterFXNode,
-                pluginName: masterPluginName
-            ),
+            // Master FX: impostazione di sessione, mai salvata nei pack.
+            masterFX: nil,
             leadingTrimSeconds: activePackTrimSeconds > 0.0 ? activePackTrimSeconds : nil
         )
     }
@@ -4572,6 +4709,8 @@ class LiveStemBackend: ObservableObject {
     }
 
     func saveCurrentPackConfigurationAndFreeze(onComplete: ((Bool) -> Void)? = nil) {
+        // Il Master FX non va nel pack, ma "Salva" ricorda anche le sue impostazioni.
+        persistMasterFX()
         guard !isFreezingPack else {
             onComplete?(false)
             return
@@ -4614,11 +4753,6 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
-        let masterConfig = captureOptionalFXSlotConfiguration(
-            node: masterFXNode,
-            pluginName: masterPluginName
-        )
-
         let metadata = StemPackMetadata(
             packName: existingMeta?.packName ?? loadedPackName,
             bpm: activePackBPM,
@@ -4641,7 +4775,8 @@ class LiveStemBackend: ObservableObject {
             padFX: nil,
             channelPreInsertFX: channelPreInsertConfigs,
             channelInsertFX: channelInsertConfigs,
-            masterFX: masterConfig,
+            // Master FX: impostazione di sessione, mai salvata nei pack.
+            masterFX: nil,
             leadingTrimSeconds: activePackTrimSeconds > 0.0 ? activePackTrimSeconds : nil
         )
 
@@ -6090,12 +6225,39 @@ class LiveStemBackend: ObservableObject {
     private func captureParameterValues(for audioUnit: AVAudioUnit) -> [String: Float]? {
         guard let tree = audioUnit.auAudioUnit.parameterTree else { return nil }
         var values: [String: Float] = [:]
+        let isGlobalScopeTree = Self.isGlobalScopeV2Tree(tree)
         for param in tree.allParameters where param.flags.contains(.flag_IsWritable) {
-            let value = param.value
+            // param.value nei plugin AUv2 (Waves J37, ecc.) è un valore in cache
+            // del bridge AUv3: se il parametro è stato girato dalla GUI del
+            // plugin la cache può essere vecchia. Il valore salvato veniva poi
+            // riapplicato DOPO il ClassInfo (corretto) e lo sovrascriveva:
+            // in Live-Set il delay del J37 tornava ai valori precedenti.
+            // Leggiamo quindi il valore vivo con AudioUnitGetParameter.
+            var value = param.value
+            if isGlobalScopeTree {
+                var live: AudioUnitParameterValue = 0
+                let status = AudioUnitGetParameter(
+                    audioUnit.audioUnit,
+                    AudioUnitParameterID(truncatingIfNeeded: param.address),
+                    kAudioUnitScope_Global,
+                    0,
+                    &live
+                )
+                if status == noErr && live.isFinite {
+                    value = live
+                }
+            }
             guard value.isFinite else { continue }
             values[String(param.address)] = value
         }
         return values.isEmpty ? nil : values
+    }
+
+    /// Vero se gli indirizzi del parameterTree coincidono con gli ID AUv2 in
+    /// scope globale (caso tipico dei plugin v2 bridgiati): solo allora
+    /// AudioUnitGetParameter(address) legge lo stesso parametro.
+    private static func isGlobalScopeV2Tree(_ tree: AUParameterTree) -> Bool {
+        return tree.allParameters.allSatisfy { $0.address <= AUParameterAddress(UInt32.max) }
     }
 
     private func applyParameterValues(_ values: [String: Float]?, to audioUnit: AVAudioUnit) {
@@ -6351,6 +6513,43 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
+    /// Allinea le proprietà AUX interne ai valori correnti del nodo built-in.
+    /// Legge tutto in locale PRIMA di assegnare, perché ogni assegnazione
+    /// rilancia applyAuxNParameters() che riscrive tutti i parametri sul nodo.
+    private func pullBuiltInAuxParametersFromNode(_ node: AVAudioUnitEffect, aux: Int) {
+        guard aux == 1 || aux == 2 else { return }
+        if let delay = node as? AVAudioUnitDelay {
+            let time = delay.delayTime
+            let feedback = delay.feedback
+            let lowPass = delay.lowPassCutoff
+            let wetDry = delay.wetDryMix
+            if aux == 1 {
+                aux1DelayTime = time
+                aux1DelayFeedback = feedback
+                aux1DelayLowPass = lowPass
+                aux1DelayWetDry = wetDry
+            } else {
+                aux2DelayTime = time
+                aux2DelayFeedback = feedback
+                aux2DelayLowPass = lowPass
+                aux2DelayWetDry = wetDry
+            }
+        } else if let reverb = node as? AVAudioUnitReverb {
+            let wetDry = reverb.wetDryMix
+            if aux == 1 { aux1ReverbWetDry = wetDry } else { aux2ReverbWetDry = wetDry }
+        } else if let distortion = node as? AVAudioUnitDistortion {
+            let preGain = distortion.preGain
+            let wetDry = distortion.wetDryMix
+            if aux == 1 {
+                aux1DistortionPreGain = preGain
+                aux1DistortionWetDry = wetDry
+            } else {
+                aux2DistortionPreGain = preGain
+                aux2DistortionWetDry = wetDry
+            }
+        }
+    }
+
     private func captureBuiltInFXParameters(for node: AVAudioUnit?, aux: Int? = nil) -> [String: Float]? {
         if let delay = node as? AVAudioUnitDelay {
             if let aux = aux {
@@ -6496,7 +6695,12 @@ class LiveStemBackend: ObservableObject {
                 parameterValues: captureParameterValues(for: customNode)
             )
         } else {
-            configureAuxEffectNode(builtInNode, type: builtInType, aux: aux)
+            // Prima si leggono i valori VERI del nodo (possono essere stati
+            // cambiati dalla GUI del plugin), poi si salvano. Prima veniva
+            // chiamato configureAuxEffectNode, che riscriveva sul nodo i valori
+            // interni (es. delay 254 ms / feedback 60) cancellando le modifiche
+            // fatte dalla GUI: in Live-Set il delay tornava diverso dal salvato.
+            pullBuiltInAuxParametersFromNode(builtInNode, aux: aux)
             return FXSlotConfiguration(
                 builtInEffectRawValue: builtInType.rawValue,
                 pluginName: nil,
@@ -7020,8 +7224,10 @@ class LiveStemBackend: ObservableObject {
             }
         }
 
+        // Master FX costante per tutta la sessione: il pack non lo cambia
+        // (anche se un metadata.json vecchio contiene ancora masterFX).
         beginPluginLoadIfNeeded(
-            config: pack.metadata.masterFX,
+            config: nil,
             currentCustomNode: masterFXNode,
             engineSampleRate: engineSampleRate,
             group: group
@@ -7194,9 +7400,9 @@ class LiveStemBackend: ObservableObject {
                 }
 
                 let masterPlan = self.resolveOptionalSlotPlan(
-                    config: pack.metadata.masterFX,
+                    config: nil,
                     currentNode: self.masterFXNode,
-                    shouldClearWhenNil: hasNewInsertSchema,
+                    shouldClearWhenNil: false,
                     candidate: masterCandidate
                 )
 
@@ -7307,7 +7513,7 @@ class LiveStemBackend: ObservableObject {
                     self.reapplySavedPluginStatesAfterPackLoad(
                         preInsertConfigs: targetPreInsertConfigs,
                         insertConfigs: targetInsertConfigs,
-                        masterConfig: pack.metadata.masterFX,
+                        masterConfig: nil, // Master FX: impostazione di sessione
                         aux1Config: pack.metadata.aux1FX,
                         aux2Config: pack.metadata.aux2FX
                     )
