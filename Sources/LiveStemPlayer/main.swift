@@ -16,7 +16,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
         window.center()
         window.title = "Live Stem Player & Mixer (macOS)"
-        window.contentView = NSHostingView(rootView: contentView)
+        // L'NSHostingView NON e' il contentView della finestra: altrimenti
+        // SwiftUI ricalcola min/max della finestra (layout completo extra)
+        // a ogni aggiornamento (updateWindowContentSizeExtremaIfNecessary).
+        let hostingView = NSHostingView(rootView: contentView)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 755))
+        hostingView.translatesAutoresizingMaskIntoConstraints = true
+        hostingView.autoresizingMask = [.width, .height]
+        hostingView.frame = container.bounds
+        container.addSubview(hostingView)
+        window.contentView = container
+        window.contentMinSize = NSSize(width: 1240, height: 700)
         window.makeKeyAndOrderFront(nil)
         
         NSApp.setActivationPolicy(.regular)

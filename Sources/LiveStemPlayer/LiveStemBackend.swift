@@ -1258,7 +1258,14 @@ class LiveStemBackend: ObservableObject {
             startEngine()
             scanAndLoadInitialStemPack()
             refreshAux2ParameterBindings()
-            loadDefaultStartupPlugins()
+            if ProcessInfo.processInfo.environment["LSP_SKIP_STARTUP_FX"] == "1" {
+                // Test A/B prestazioni: avvio senza plugin AU di default
+                // (L1+, Convology XT, J37) per capire se gli stalli del
+                // main thread arrivano dai plugin di terze parti.
+                PerfLogger.shared.log("[STARTUP FX] Plugin di default saltati (LSP_SKIP_STARTUP_FX=1)")
+            } else {
+                loadDefaultStartupPlugins()
+            }
             setupMIDI()
             setupMeterTimer()
         }

@@ -231,6 +231,79 @@ final class MainThreadWatchdog {
     private var pingSentTicks: UInt64 = 0
     private var reportedStage = 0
 
+    // Campionamento automatico dello stack durante uno stallo lungo:
+    // lancia /usr/bin/sample sul nostro processo e salva il report in
+    // ~/Library/Logs. Il report mostra esattamente quale funzione tiene
+    // occupato il main thread (SwiftUI, plugin AU, I/O, ...).
+    private let sampleQueue = DispatchQueue(
+        label: "com.livestemplayer.stallsampler",
+        qos: .utility
+    )
+    private var lastSampleTicks: UInt64 = 0
+    private var sampleCount = 0
+    private var isSampling = false
+    private static let maxSamplesPerSession = 6
+    private static let minSampleSpacingMs = 20_000.0
+
+    private func captureStallSampleIfAllowed() {
+        let nowTicks = HostTimeClock.nowTicks()
+        stateLock.lock()
+        let spacingOK = lastSampleTicks == 0 ||
+            HostTimeClock.milliseconds(from: lastSampleTicks, to: nowTicks) >= Self.minSampleSpacingMs
+        guard !isSampling,
+              spacingOK,
+              sampleCount < Self.maxSamplesPerSession else {
+            stateLock.unlock()
+            return
+        }
+        isSampling = true
+        sampleCount += 1
+        lastSampleTicks = nowTicks
+        stateLock.unlock()
+
+        sampleQueue.async { [weak self] in
+            defer {
+                self?.stateLock.lock()
+                self?.isSampling = false
+                self?.stateLock.unlock()
+            }
+
+            let samplerPath = "/usr/bin/sample"
+            guard FileManager.default.isExecutableFile(atPath: samplerPath),
+                  let logsDir = FileManager.default
+                    .urls(for: .libraryDirectory, in: .userDomainMask).first?
+                    .appendingPathComponent("Logs", isDirectory: true) else {
+                return
+            }
+
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyyMMdd_HHmmss"
+            let outURL = logsDir.appendingPathComponent(
+                "LiveStemPlayer_stall_\(formatter.string(from: Date())).txt"
+            )
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: samplerPath)
+            process.arguments = [
+                String(ProcessInfo.processInfo.processIdentifier),
+                "2",
+                "-mayDie",
+                "-file",
+                outURL.path
+            ]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+
+            do {
+                try process.run()
+                process.waitUntilExit()
+                PerfLogger.shared.log("[LAG MAIN] Stack del main thread salvato in: \(outURL.path)")
+            } catch {
+                PerfLogger.shared.log("[LAG MAIN] Impossibile campionare lo stallo: \(error.localizedDescription)")
+            }
+        }
+    }
+
     func start() {
         stop()
 
@@ -268,6 +341,7 @@ final class MainThreadWatchdog {
                 reportedStage = 3
                 stateLock.unlock()
                 PerfLogger.shared.log(String(format: "[LAG MAIN] Main thread BLOCCATO da %.0f ms! (contesto: %@)", elapsedMs, context))
+                captureStallSampleIfAllowed()
                 return
             } else if elapsedMs >= 500.0 && reportedStage < 2 {
                 reportedStage = 2

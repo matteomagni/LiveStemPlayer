@@ -498,30 +498,38 @@ struct MixerStripsView: View {
 
     var body: some View {
         HStack(spacing: 3) {
+            // Ogni strip vive in un NSHostingView separato: un knob, un fader
+            // o un meter che cambia ricalcola il layout SOLO della sua strip,
+            // non dell'intera finestra (su macOS 10.15 il layout SwiftUI di
+            // stack annidati costa secondi se ricalcolato tutto insieme).
             ForEach(backend.channels) { channel in
-                ChannelStripContainerView(
-                    channel: channel,
-                    operatingMode: self.backend.operatingMode,
-                    backend: self.backend,
-                    returnSlot: self.returnSlot(for: channel.index),
-                    onChoosePreInsert: { self.pickerTarget = .preInsert(channel.index) },
-                    onChooseInsert: { self.pickerTarget = .insert(channel.index) }
-                )
-                .frame(minWidth: 0, maxWidth: .infinity)
+                IsolatedHost(AnyView(
+                    ChannelStripContainerView(
+                        channel: channel,
+                        operatingMode: self.backend.operatingMode,
+                        backend: self.backend,
+                        returnSlot: self.returnSlot(for: channel.index),
+                        onChoosePreInsert: { self.pickerTarget = .preInsert(channel.index) },
+                        onChooseInsert: { self.pickerTarget = .insert(channel.index) }
+                    )
+                ))
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             }
 
-            MasterStripView(
-                pluginName: backend.masterPluginName,
-                pluginError: backend.masterPluginError,
-                leftMeter: backend.masterLeftMeter,
-                rightMeter: backend.masterRightMeter,
-                onChoose: { self.pickerTarget = .master },
-                onOpenGUI: {
-                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
-                    self.backend.openMasterGUI(forceGeneric: forceGeneric)
-                }
-            )
-            .frame(minWidth: 0, maxWidth: .infinity)
+            IsolatedHost(AnyView(
+                MasterStripView(
+                    pluginName: backend.masterPluginName,
+                    pluginError: backend.masterPluginError,
+                    leftMeter: backend.masterLeftMeter,
+                    rightMeter: backend.masterRightMeter,
+                    onChoose: { self.pickerTarget = .master },
+                    onOpenGUI: {
+                        let forceGeneric = NSEvent.modifierFlags.contains(.option)
+                        self.backend.openMasterGUI(forceGeneric: forceGeneric)
+                    }
+                )
+            ))
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         }
         .frame(maxHeight: .infinity)
         .onAppear {
@@ -1093,7 +1101,6 @@ struct StripKnobView: View {
                 .font(.system(size: 7.5, weight: .bold))
                 .foregroundColor(labelColor)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
 
             knobFace
 
@@ -1101,7 +1108,7 @@ struct StripKnobView: View {
                 .font(.system(size: 8.5, weight: .bold))
                 .foregroundColor(isHighlighted ? Color.orange : Color.white)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .frame(height: 11)
         }
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
@@ -1556,18 +1563,15 @@ struct ChannelMeterView: View {
                     .fill(Color.black.opacity(0.8))
                     .frame(width: barWidth, height: barHeight)
 
+                // Segmenti a dimensione fissa, riempiti con scaleEffect:
+                // il livello cambia solo il rendering, mai il layout.
+                // (niente .mask: su macOS 10.15 dentro NSHostingView annidati crasha)
                 VStack(spacing: 0) {
-                    Rectangle()
-                        .fill(Color.red)
-                        .frame(width: barWidth, height: max(0, min(redSpan, fillHeight - (greenThreshold + yellowSpan))))
-                    Rectangle()
-                        .fill(Color.yellow)
-                        .frame(width: barWidth, height: max(0, min(yellowSpan, fillHeight - greenThreshold)))
-                    Rectangle()
-                        .fill(Color.green)
-                        .frame(width: barWidth, height: max(0, min(greenThreshold, fillHeight)))
+                    meterSegment(.red, span: redSpan, filled: fillHeight - (greenThreshold + yellowSpan))
+                    meterSegment(.yellow, span: yellowSpan, filled: fillHeight - greenThreshold)
+                    meterSegment(.green, span: greenThreshold, filled: fillHeight)
                 }
-                .cornerRadius(2)
+                .frame(width: barWidth, height: barHeight)
 
                 Rectangle()
                     .fill(Color.white.opacity(0.6))
@@ -1576,6 +1580,17 @@ struct ChannelMeterView: View {
             }
             .frame(width: barWidth + 4, height: barHeight)
         }
+    }
+}
+
+extension ChannelMeterView {
+    fileprivate func meterSegment(_ color: Color, span: CGFloat, filled: CGFloat) -> some View {
+        let ratio = span > 0 ? min(1.0, max(0.001, filled / span)) : 0.001
+        return Rectangle()
+            .fill(color)
+            .frame(width: barWidth, height: span)
+            .scaleEffect(x: 1.0, y: ratio, anchor: .bottom)
+            .opacity(filled > 0 ? 1.0 : 0.0)
     }
 }
 
@@ -1967,11 +1982,20 @@ struct AUPluginPickerModal: View {
 
 // MARK: - Left Track Loader & Stem Pack Playlist View
 
-private struct PlaylistRowFramePreferenceKey: PreferenceKey {
-    static var defaultValue: [UUID: CGRect] = [:]
+/// Contenitore NON osservato per i frame delle righe della playlist.
+/// Prima i frame passavano da una PreferenceKey -> @State, che invalidava
+/// la vista a ogni layout ("Bound preference ... tried to update multiple
+/// times per frame") e innescava cicli di layout sul main thread.
+/// I frame servono solo durante il drag, quindi basta scriverli qui senza
+/// provocare re-render.
+final class PlaylistRowFrameStore {
+    var frames: [UUID: CGRect] = [:]
 
-    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    func record(_ id: UUID, frame: CGRect) -> Color {
+        if frames[id] != frame {
+            frames[id] = frame
+        }
+        return Color.clear
     }
 }
 
@@ -1987,6 +2011,7 @@ private struct PlaylistStemPackRow: View {
     let isPackPlaying: Bool
     let isLoadingPack: Bool
     let packID: UUID
+    let frameStore: PlaylistRowFrameStore
     let isDragging: Bool
     let dragTranslationY: CGFloat
     let showTopDropLine: Bool
@@ -2146,9 +2171,9 @@ private struct PlaylistStemPackRow: View {
 
     private var framePreferenceReader: some View {
         GeometryReader { geo in
-            Color.clear.preference(
-                key: PlaylistRowFramePreferenceKey.self,
-                value: [self.packID: geo.frame(in: .named("PlaylistScrollSpace"))]
+            self.frameStore.record(
+                self.packID,
+                frame: geo.frame(in: .named("PlaylistScrollSpace"))
             )
         }
     }
@@ -2173,7 +2198,7 @@ private struct PlaylistStemPackRow: View {
 struct LeftTrackLoaderView: View {
     @ObservedObject var backend: LiveStemBackend
 
-    @State private var rowFrames: [UUID: CGRect] = [:]
+    @State private var rowFrameStore = PlaylistRowFrameStore()
     @State private var draggingPackID: UUID? = nil
     @State private var dragTranslationY: CGFloat = 0.0
     @State private var dropTargetIndex: Int? = nil
@@ -2274,9 +2299,6 @@ struct LeftTrackLoaderView: View {
                     }
                 }
                 .coordinateSpace(name: "PlaylistScrollSpace")
-                .onPreferenceChange(PlaylistRowFramePreferenceKey.self) { frames in
-                    self.rowFrames = frames
-                }
             }
             .frame(maxHeight: .infinity)
         }
@@ -2295,6 +2317,7 @@ struct LeftTrackLoaderView: View {
         from sourceIndex: Int,
         translationY: CGFloat
     ) -> Int {
+        let rowFrames = rowFrameStore.frames
         guard let startFrame = rowFrames[id] else {
             return sourceIndex
         }
@@ -2346,6 +2369,7 @@ struct LeftTrackLoaderView: View {
             isPackPlaying: isPackPlaying,
             isLoadingPack: backend.isLoadingPack,
             packID: pack.id,
+            frameStore: rowFrameStore,
             isDragging: isDragging,
             dragTranslationY: dragTranslationY,
             showTopDropLine: showTopDropLine,
@@ -2571,3 +2595,53 @@ final class KnobInputNSView: NSView {
 }
 
 #endif
+
+// MARK: - Isolated Hosting (layout SwiftUI confinato a un sotto-albero)
+
+/// NSView contenitore senza dimensione intrinseca che ospita un NSHostingView.
+/// Il SwiftUI esterno lo vede come una foglia flessibile, quindi non entra
+/// nel sotto-albero per misurarlo; il sotto-albero ha il suo grafo e
+/// ricalcola il layout da solo quando cambia.
+final class IsolatedHostContainerView: NSView {
+    let host: NSHostingView<AnyView>
+
+    init(rootView: AnyView) {
+        host = NSHostingView(rootView: rootView)
+        super.init(frame: .zero)
+        host.translatesAutoresizingMaskIntoConstraints = true
+        host.autoresizingMask = [.width, .height]
+        host.frame = bounds
+        addSubview(host)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) non supportato")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+
+    override func layout() {
+        super.layout()
+        if host.frame != bounds {
+            host.frame = bounds
+        }
+    }
+}
+
+struct IsolatedHost: NSViewRepresentable {
+    let content: AnyView
+
+    init(_ content: AnyView) {
+        self.content = content
+    }
+
+    func makeNSView(context: Context) -> IsolatedHostContainerView {
+        IsolatedHostContainerView(rootView: content)
+    }
+
+    func updateNSView(_ nsView: IsolatedHostContainerView, context: Context) {
+        nsView.host.rootView = content
+    }
+}
