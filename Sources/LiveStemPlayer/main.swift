@@ -10,7 +10,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let contentView = ContentView(backend: backend)
         
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1580, height: 800),
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 755),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false
         )

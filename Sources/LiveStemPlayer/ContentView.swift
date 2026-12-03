@@ -8,26 +8,23 @@ struct ContentView: View {
     var body: some View {
         HStack(spacing: 0) {
             LeftTrackLoaderView(backend: backend)
-                .frame(width: 260)
+                .frame(width: 168)
 
             Divider()
 
             VStack(spacing: 0) {
                 HeaderView(backend: backend)
-                    .padding(16)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
 
                 Divider()
 
-                ChannelsScrollView(backend: backend)
-                    .padding(16)
+                MixerStripsView(backend: backend)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
             }
-
-            Divider()
-
-            FXRackView(backend: backend)
-                .frame(width: 190)
         }
-        .frame(minWidth: 1240, minHeight: 820)
+        .frame(minWidth: 1240, minHeight: 700)
     }
 }
 
@@ -37,6 +34,7 @@ struct HeaderView: View {
     @ObservedObject var backend: LiveStemBackend
     @State private var bpmInputText: String = "120"
     @State private var isSettingsPresented: Bool = false
+    @State private var isSetAllInsertPickerPresented: Bool = false
 
     private func formattedBPM(_ bpm: Double) -> String {
         if abs(bpm - bpm.rounded()) < 0.005 {
@@ -58,38 +56,124 @@ struct HeaderView: View {
         bpmInputText = formattedBPM(backend.activePackBPM)
     }
 
-    private var barDurationText: String {
-        let secondsPerBar = 240.0 / max(20.0, backend.activePackBPM)
-        return String(format: "4/4 = %.2fs", secondsPerBar)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("8-CH STEM MIXER")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                operatingModeSection
+
+                bpmControlSection
+                    .sheet(isPresented: $isSetAllInsertPickerPresented) {
+                        AUPluginPickerModal(
+                            slotTitle: "ALL INSERT PAD FX",
+                            catalog: AUPluginCatalog.shared,
+                            allowNone: false
+                        ) { choice in
+                            switch choice {
+                            case .none:
+                                break
+                            case .builtIn(let type):
+                                self.backend.setAllInsertPadBuiltIn(type: type)
+                            case .audioUnit(let component):
+                                self.backend.setAllInsertPadPlugin(component)
+                            }
+                        }
+                        .frame(width: 620, height: 540)
+                    }
+
+                Button(action: {
+                    self.isSettingsPresented = true
+                }) {
+                    Text("Settings")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.secondary.opacity(0.16))
+                        .cornerRadius(6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainButtonStyle())
+                .sheet(isPresented: $isSettingsPresented) {
+                    SettingsModalView(
+                        backend: self.backend,
+                        onSetAllInsertPadFX: {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                self.isSetAllInsertPickerPresented = true
+                            }
+                        }
+                    )
+                    .frame(width: 540, height: 375)
+                }
+            }
+
+            if backend.isFreezingPack, let freezeMsg = backend.freezeStatusMessage {
+                Text(freezeMsg)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color.orange)
+                    .lineLimit(1)
+            }
+        }
     }
 
-    var body: some View {
-        HStack(spacing: 12) {
-            Text("MACOS 8-CHANNEL STEM MIXER")
-                .font(.system(size: 16, weight: .bold))
+    private var operatingModeSection: some View {
+        let isDisabled = backend.isLoadingPack || backend.isFreezingPack
 
-            Spacer()
+        return HStack(spacing: 4) {
+            modeToggleButton(
+                mode: .prepare,
+                activeColor: Color.blue,
+                isDisabled: isDisabled
+            )
 
-            bpmControlSection
+            modeToggleButton(
+                mode: .liveSet,
+                activeColor: Color.orange,
+                isDisabled: isDisabled
+            )
 
-            Button(action: {
-                self.isSettingsPresented = true
-            }) {
-                Text("Settings")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(Color.primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.secondary.opacity(0.16))
-                    .cornerRadius(6)
-                    .contentShape(Rectangle())
+            if backend.operatingMode == .prepare && backend.loadedPackURL != nil && backend.hasUnfrozenPrepareChanges {
+                Text("NON FREEZATO")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(Color.orange)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.15))
+                    .cornerRadius(4)
             }
-            .buttonStyle(PlainButtonStyle())
         }
-        .sheet(isPresented: $isSettingsPresented) {
-            SettingsModalView(backend: self.backend)
-                .frame(width: 540, height: 270)
+        .padding(3)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(6)
+    }
+
+    private func modeToggleButton(
+        mode: MixerOperatingMode,
+        activeColor: Color,
+        isDisabled: Bool
+    ) -> some View {
+        let isSelected = (backend.operatingMode == mode)
+
+        return Button(action: {
+            self.backend.setOperatingMode(mode)
+        }) {
+            Text(mode.displayName)
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundColor(isSelected ? Color.white : Color.primary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(isSelected ? activeColor : Color.clear)
+                .cornerRadius(4)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.6 : 1.0)
     }
 
     private var bpmControlSection: some View {
@@ -160,11 +244,6 @@ struct HeaderView: View {
             }
             .buttonStyle(PlainButtonStyle())
             .disabled(backend.isLoadingPack || !backend.hasAnyLoadedStem)
-
-            Text(barDurationText)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(Color.secondary)
-                .padding(.leading, 2)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -181,6 +260,7 @@ struct HeaderView: View {
 
 struct SettingsModalView: View {
     @ObservedObject var backend: LiveStemBackend
+    let onSetAllInsertPadFX: () -> Void
     @Environment(\.presentationMode) var presentationMode
 
     var body: some View {
@@ -262,6 +342,37 @@ struct SettingsModalView: View {
                 }
             }
 
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Insert Pad (FX Canali)")
+                    .font(.system(size: 12, weight: .bold))
+
+                Text("Imposta lo stesso plugin Insert o rimuove tutti gli Insert su tutti i canali e i pack.")
+                    .font(.system(size: 10))
+                    .foregroundColor(Color.secondary)
+
+                HStack(spacing: 8) {
+                    Button("Set All Insert Pad FX") {
+                        self.presentationMode.wrappedValue.dismiss()
+                        self.onSetAllInsertPadFX()
+                    }
+                    .disabled(backend.isLoadingPack)
+
+                    Button("Reset All Insert Pad FX") {
+                        self.backend.resetAllInsertPadFX()
+                    }
+                    .disabled(backend.isLoadingPack)
+                }
+
+                if let cleanupMessage = backend.insertCleanupStatusMessage {
+                    Text(cleanupMessage)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(backend.insertCleanupIsError ? Color.red : Color.green)
+                        .lineLimit(2)
+                }
+            }
+
             Spacer()
 
             Divider()
@@ -297,24 +408,7 @@ struct SettingsModalView: View {
     }
 }
 
-// MARK: - FX Rack View
-
-private enum PluginPickerTarget {
-    case aux2
-    case aux1
-    case master
-
-    var title: String {
-        switch self {
-        case .aux2:
-            return "AUX 2"
-        case .aux1:
-            return "AUX 1"
-        case .master:
-            return "MASTER FX"
-        }
-    }
-}
+// MARK: - FX Selection & Slot Picker
 
 enum FXSelectionChoice {
     case none
@@ -322,207 +416,1270 @@ enum FXSelectionChoice {
     case audioUnit(AVAudioUnitComponent)
 }
 
-struct FXRackView: View {
+enum SlotPickerTarget: Identifiable {
+    case preInsert(Int)
+    case insert(Int)
+    case aux1
+    case aux2
+    case master
+
+    var id: String {
+        switch self {
+        case .preInsert(let i): return "pre-\(i)"
+        case .insert(let i): return "ins-\(i)"
+        case .aux1: return "aux1"
+        case .aux2: return "aux2"
+        case .master: return "master"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .preInsert(let i): return "CH \(i + 1) PRE-INSERT (COMP / DYN)"
+        case .insert(let i): return "CH \(i + 1) INSERT PAD"
+        case .aux1: return "AUX 1"
+        case .aux2: return "AUX 2"
+        case .master: return "MASTER FX"
+        }
+    }
+
+    var allowNone: Bool {
+        switch self {
+        case .aux1, .aux2: return false
+        default: return true
+        }
+    }
+}
+
+// MARK: - Strip Style
+
+enum StripStyle {
+    static let background = Color(red: 0.12, green: 0.13, blue: 0.15)
+    static let dimText = Color(white: 0.55)
+    static let preAccent = Color(red: 0.25, green: 0.52, blue: 0.96)
+    static let insertAccent = Color.orange
+    static let pluginText = Color(red: 0.45, green: 0.70, blue: 1.0)
+    static let errorText = Color(red: 1.0, green: 0.45, blue: 0.45)
+    static let frozenText = Color(red: 0.45, green: 0.90, blue: 0.55)
+    static let knobAccent = Color(red: 0.58, green: 0.38, blue: 0.90)
+}
+
+struct StripDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.12))
+            .frame(height: 1)
+    }
+}
+
+enum KnobFormat {
+    static func signed(_ v: Double) -> String {
+        if abs(v) < 0.05 { return "0.0" }
+        return v > 0 ? String(format: "+%.1f", v) : String(format: "%.1f", v)
+    }
+}
+
+// MARK: - Mixer (8 strips + master)
+
+struct ReturnSlotInfo {
+    let tag: String
+    let name: String
+    let hasCustomPlugin: Bool
+    let error: String?
+    let onChoose: () -> Void
+    let onOpenGUI: () -> Void
+}
+
+struct MixerStripsView: View {
     @ObservedObject var backend: LiveStemBackend
     @ObservedObject var catalog: AUPluginCatalog = .shared
 
-    @State private var isPluginPickerPresented = false
-    @State private var pickerTarget: PluginPickerTarget = .aux1
+    @State private var pickerTarget: SlotPickerTarget? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("FX RACK")
-                .font(.system(size: 14, weight: .bold))
+        HStack(spacing: 3) {
+            ForEach(backend.channels) { channel in
+                ChannelStripContainerView(
+                    channel: channel,
+                    operatingMode: self.backend.operatingMode,
+                    backend: self.backend,
+                    returnSlot: self.returnSlot(for: channel.index),
+                    onChoosePreInsert: { self.pickerTarget = .preInsert(channel.index) },
+                    onChooseInsert: { self.pickerTarget = .insert(channel.index) }
+                )
+                .frame(minWidth: 0, maxWidth: .infinity)
+            }
 
-            Divider()
-
-            effectSlot(
-                title: "AUX 2",
-                subtitle: "Return CH8",
-                defaultEffectName: backend.aux2EffectType.defaultDisplayName,
-                pluginName: backend.aux2PluginName,
-                pluginError: backend.aux2PluginError,
-                isDefaultColorSecondary: false,
-                isGUIDisabled: false,
-                onChoosePlugin: {
-                    openPluginPicker(for: .aux2)
-                },
-                onOpenGUI: {
-                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
-                    backend.openAux2GUI(forceGeneric: forceGeneric)
-                }
-            )
-
-            Divider()
-
-            effectSlot(
-                title: "AUX 1",
-                subtitle: "Return CH7",
-                defaultEffectName: backend.aux1EffectType.defaultDisplayName,
-                pluginName: backend.aux1PluginName,
-                pluginError: backend.aux1PluginError,
-                isDefaultColorSecondary: false,
-                isGUIDisabled: false,
-                onChoosePlugin: {
-                    openPluginPicker(for: .aux1)
-                },
-                onOpenGUI: {
-                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
-                    backend.openAux1GUI(forceGeneric: forceGeneric)
-                }
-            )
-
-            Divider()
-
-            effectSlot(
-                title: "MASTER FX",
-                subtitle: "Post Main Out",
-                defaultEffectName: "Nessuno (Bypass)",
+            MasterStripView(
                 pluginName: backend.masterPluginName,
                 pluginError: backend.masterPluginError,
-                isDefaultColorSecondary: true,
-                isGUIDisabled: backend.masterPluginName == nil,
-                onChoosePlugin: {
-                    openPluginPicker(for: .master)
-                },
+                leftMeter: backend.masterLeftMeter,
+                rightMeter: backend.masterRightMeter,
+                onChoose: { self.pickerTarget = .master },
                 onOpenGUI: {
                     let forceGeneric = NSEvent.modifierFlags.contains(.option)
-                    backend.openMasterGUI(forceGeneric: forceGeneric)
+                    self.backend.openMasterGUI(forceGeneric: forceGeneric)
                 }
             )
-
-            Divider()
-
-            masterOutputMetersSection
-
-            Spacer()
+            .frame(minWidth: 0, maxWidth: .infinity)
         }
-        .padding(14)
         .frame(maxHeight: .infinity)
-        .background(Color.secondary.opacity(0.05))
         .onAppear {
-            catalog.refresh()
+            self.catalog.refresh()
         }
-        .sheet(isPresented: $isPluginPickerPresented) {
+        .sheet(item: $pickerTarget) { target in
             AUPluginPickerModal(
-                slotTitle: pickerTarget.title,
-                catalog: catalog,
-                allowNone: pickerTarget == .master
+                slotTitle: target.title,
+                catalog: self.catalog,
+                allowNone: target.allowNone
             ) { choice in
-                switch (pickerTarget, choice) {
-                case (.aux1, .builtIn(let type)):
-                    backend.setAux1EffectType(type)
-
-                case (.aux1, .audioUnit(let component)):
-                    backend.setAux1Plugin(component)
-
-                case (.aux2, .builtIn(let type)):
-                    backend.setAux2EffectType(type)
-
-                case (.aux2, .audioUnit(let component)):
-                    backend.setAux2Plugin(component)
-
-                case (.master, .none):
-                    backend.clearMasterPlugin()
-
-                case (.master, .builtIn(let type)):
-                    backend.setMasterBuiltInEffect(type)
-
-                case (.master, .audioUnit(let component)):
-                    backend.setMasterPlugin(component)
-
-                case (.aux1, .none), (.aux2, .none):
-                    break
-                }
+                self.handlePick(target, choice)
             }
             .frame(width: 620, height: 540)
         }
     }
 
-    private var masterOutputMetersSection: some View {
-        VStack(spacing: 8) {
-            Text("MASTER OUT")
-                .font(.system(size: 12, weight: .bold))
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 16) {
-                VStack(spacing: 3) {
-                    ChannelMeterView(meter: backend.masterLeftMeter)
-                    Text("L")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.secondary)
+    private func returnSlot(for index: Int) -> ReturnSlotInfo? {
+        if index == 6 {
+            return ReturnSlotInfo(
+                tag: "AUX1",
+                name: backend.aux1PluginName ?? backend.aux1EffectType.defaultDisplayName,
+                hasCustomPlugin: backend.aux1PluginName != nil,
+                error: backend.aux1PluginError,
+                onChoose: { self.pickerTarget = .aux1 },
+                onOpenGUI: {
+                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
+                    self.backend.openAux1GUI(forceGeneric: forceGeneric)
                 }
-
-                VStack(spacing: 3) {
-                    ChannelMeterView(meter: backend.masterRightMeter)
-                    Text("R")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.secondary)
+            )
+        }
+        if index == 7 {
+            return ReturnSlotInfo(
+                tag: "AUX2",
+                name: backend.aux2PluginName ?? backend.aux2EffectType.defaultDisplayName,
+                hasCustomPlugin: backend.aux2PluginName != nil,
+                error: backend.aux2PluginError,
+                onChoose: { self.pickerTarget = .aux2 },
+                onOpenGUI: {
+                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
+                    self.backend.openAux2GUI(forceGeneric: forceGeneric)
                 }
-            }
-            .frame(maxWidth: .infinity)
+            )
+        }
+        return nil
+    }
+
+    private func handlePick(_ target: SlotPickerTarget, _ choice: FXSelectionChoice) {
+        switch (target, choice) {
+        case (.preInsert(let i), .none):
+            backend.clearChannelPreInsert(at: i)
+        case (.preInsert(let i), .builtIn(let type)):
+            backend.setChannelPreInsertBuiltIn(at: i, type: type)
+        case (.preInsert(let i), .audioUnit(let component)):
+            backend.setChannelPreInsertPlugin(at: i, component: component)
+
+        case (.insert(let i), .none):
+            backend.clearChannelInsert(at: i)
+        case (.insert(let i), .builtIn(let type)):
+            backend.setChannelInsertBuiltIn(at: i, type: type)
+        case (.insert(let i), .audioUnit(let component)):
+            backend.setChannelInsertPlugin(at: i, component: component)
+
+        case (.aux1, .builtIn(let type)):
+            backend.setAux1EffectType(type)
+        case (.aux1, .audioUnit(let component)):
+            backend.setAux1Plugin(component)
+        case (.aux2, .builtIn(let type)):
+            backend.setAux2EffectType(type)
+        case (.aux2, .audioUnit(let component)):
+            backend.setAux2Plugin(component)
+
+        case (.master, .none):
+            backend.clearMasterPlugin()
+        case (.master, .builtIn(let type)):
+            backend.setMasterBuiltInEffect(type)
+        case (.master, .audioUnit(let component)):
+            backend.setMasterPlugin(component)
+
+        case (.aux1, .none), (.aux2, .none):
+            break
         }
     }
+}
 
-    private func openPluginPicker(for target: PluginPickerTarget) {
-        pickerTarget = target
-        isPluginPickerPresented = true
+// MARK: - FX Slot (stesso layout per PRE / PAD / AUX1 / AUX2 / MASTER)
+
+struct StripFXSlotView: View {
+    let tag: String
+    let name: String
+    let nameColor: Color
+    var showToggle: Bool = false
+    var isOn: Bool = false
+    var toggleEnabled: Bool = true
+    var accent: Color = Color.blue
+    var isLocked: Bool = false
+    var canOpenGUI: Bool = true
+    var onToggle: () -> Void = {}
+    let onChoose: () -> Void
+    let onOpenGUI: () -> Void
+
+    static let height: CGFloat = 35.0
+
+    var body: some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 3) {
+                Text(tag)
+                    .font(.system(size: 7.5, weight: .bold))
+                    .foregroundColor(Color(white: 0.5))
+                Text(name)
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundColor(nameColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .frame(height: 11)
+
+            HStack(spacing: 3) {
+                if showToggle {
+                    toggleButton
+                }
+                slotButton("+FX", enabled: !isLocked, action: onChoose)
+                slotButton("GUI", enabled: canOpenGUI && !isLocked, action: onOpenGUI)
+            }
+        }
+        .frame(height: StripFXSlotView.height)
+        .opacity(isLocked ? 0.55 : 1.0)
     }
 
-    private func effectSlot(
-        title: String,
-        subtitle: String,
-        defaultEffectName: String,
-        pluginName: String?,
-        pluginError: String?,
-        isDefaultColorSecondary: Bool,
-        isGUIDisabled: Bool,
-        onChoosePlugin: @escaping () -> Void,
-        onOpenGUI: @escaping () -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private var toggleButton: some View {
+        let lit = isOn && toggleEnabled
+        return Button(action: onToggle) {
+            Text(isOn ? "ON" : "BYP")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundColor(lit ? Color.white : Color.white.opacity(0.75))
+                .frame(width: 28, height: 22)
+                .background(lit ? accent : Color.white.opacity(0.14))
+                .cornerRadius(4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(!toggleEnabled || isLocked)
+    }
+
+    private func slotButton(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             Text(title)
-                .font(.system(size: 12, weight: .bold))
-
-            Text(subtitle)
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-
-            if let pluginName = pluginName {
-                Text(pluginName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.blue)
-                    .lineLimit(2)
-            } else {
-                Text(defaultEffectName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(isDefaultColorSecondary ? .secondary : .orange)
-                    .lineLimit(2)
-            }
-
-            Button(action: onChoosePlugin) {
-                HStack {
-                    Text("+")
-                    Text("Select FX / Plugin")
-                }
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(Color.white.opacity(enabled ? 0.9 : 0.35))
                 .frame(maxWidth: .infinity)
+                .frame(height: 22)
+                .background(Color.white.opacity(enabled ? 0.14 : 0.06))
+                .cornerRadius(4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(!enabled)
+    }
+}
+
+// MARK: - Channel Strip
+
+struct ChannelStripContainerView: View {
+    @ObservedObject var channel: AudioChannelStrip
+    let operatingMode: MixerOperatingMode
+    let backend: LiveStemBackend
+    let returnSlot: ReturnSlotInfo?
+    let onChoosePreInsert: () -> Void
+    let onChooseInsert: () -> Void
+
+    private var isPreInsertLocked: Bool {
+        operatingMode == .liveSet
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            channelHeader
+            topSlots
+            StripDivider()
+            eqAndKnobsSection
+            StripDivider()
+            ChannelFaderView(channel: channel)
+            StripDivider()
+            bottomSection
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(StripStyle.background)
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+        )
+    }
+
+    // MARK: Header
+
+    private var channelHeader: some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Text("CH \(channel.index + 1)")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundColor(.white)
+
+                Spacer(minLength: 2)
+
+                if channel.index < 6 {
+                    Button(action: {
+                        self.pickAudioFile()
+                    }) {
+                        Text("+WAV")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundColor(Color(red: 0.45, green: 0.70, blue: 1.0))
+                            .padding(.horizontal, 6)
+                            .frame(height: 18)
+                            .background(Color.blue.opacity(0.25))
+                            .cornerRadius(4)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                } else {
+                    Text("AUX")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(StripStyle.dimText)
+                }
             }
 
-            Button(action: onOpenGUI) {
-                Text("Open GUI")
-                    .font(.system(size: 10, weight: .medium))
+            Text(channel.displayName)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(
+                    channel.index < 6 && channel.currentFile != nil
+                        ? Color.white
+                        : StripStyle.dimText
+                )
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.75)
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+        }
+    }
+
+    private func pickAudioFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        backend.loadSingleChannelFile(at: channel.index, url: url)
+    }
+
+    // MARK: Slots
+
+    private var topSlots: some View {
+        VStack(spacing: 4) {
+            firstSlot
+            insertSlot
+        }
+    }
+
+    @ViewBuilder
+    private var firstSlot: some View {
+        if channel.index < 6 {
+            StripFXSlotView(
+                tag: "PRE",
+                name: preInsertTitleText,
+                nameColor: preInsertTitleColor,
+                showToggle: true,
+                isOn: channel.isPreInsertActive,
+                toggleEnabled: channel.preInsertPluginName != nil,
+                accent: StripStyle.preAccent,
+                isLocked: isPreInsertLocked,
+                canOpenGUI: channel.preInsertPluginName != nil,
+                onToggle: {
+                    self.backend.toggleChannelPreInsertActive(at: self.channel.index)
+                },
+                onChoose: onChoosePreInsert,
+                onOpenGUI: {
+                    let forceGeneric = NSEvent.modifierFlags.contains(.option)
+                    self.backend.openChannelPreInsertGUI(
+                        at: self.channel.index,
+                        forceGeneric: forceGeneric
+                    )
+                }
+            )
+        } else if let info = returnSlot {
+            StripFXSlotView(
+                tag: info.tag,
+                name: info.error ?? info.name,
+                nameColor: info.error != nil
+                    ? StripStyle.errorText
+                    : (info.hasCustomPlugin ? StripStyle.pluginText : Color.orange),
+                onChoose: info.onChoose,
+                onOpenGUI: info.onOpenGUI
+            )
+        }
+    }
+
+    private var insertSlot: some View {
+        StripFXSlotView(
+            tag: "PAD",
+            name: channel.insertPluginError ?? channel.insertPluginName ?? "Nessun FX",
+            nameColor: channel.insertPluginError != nil
+                ? StripStyle.errorText
+                : (channel.insertPluginName != nil ? StripStyle.pluginText : StripStyle.dimText),
+            showToggle: true,
+            isOn: channel.isInsertActive,
+            toggleEnabled: true,
+            accent: StripStyle.insertAccent,
+            canOpenGUI: channel.insertPluginName != nil,
+            onToggle: {
+                self.channel.isInsertActive.toggle()
+            },
+            onChoose: onChooseInsert,
+            onOpenGUI: {
+                let forceGeneric = NSEvent.modifierFlags.contains(.option)
+                self.backend.openChannelInsertGUI(
+                    at: self.channel.index,
+                    forceGeneric: forceGeneric
+                )
+            }
+        )
+    }
+
+    private var preInsertTitleText: String {
+        if operatingMode == .liveSet {
+            return channel.isUsingFrozenAudio ? "FROZEN AUDIO" : "Pre-Insert (Live)"
+        }
+        return channel.preInsertPluginError ?? channel.preInsertPluginName ?? "Pre-Insert (Dyn)"
+    }
+
+    private var preInsertTitleColor: Color {
+        if operatingMode == .liveSet {
+            return channel.isUsingFrozenAudio ? StripStyle.frozenText : StripStyle.dimText
+        }
+        if channel.preInsertPluginError != nil {
+            return StripStyle.errorText
+        }
+        if channel.preInsertPluginName != nil {
+            return StripStyle.pluginText
+        }
+        return StripStyle.dimText
+    }
+
+    // MARK: EQ + knobs
+
+    private var eqAndKnobsSection: some View {
+        VStack(spacing: 3) {
+            eqControlBar
+            ChannelKnobsView(channel: channel)
+        }
+    }
+
+    private var eqControlBar: some View {
+        HStack(spacing: 3) {
+            Button(action: {
+                self.backend.toggleChannelEQEnabled(at: self.channel.index)
+            }) {
+                Text(channel.isEQEnabled ? "EQ ON" : "EQ OFF")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(channel.isEQEnabled ? Color.white : Color.white.opacity(0.75))
                     .frame(maxWidth: .infinity)
+                    .frame(height: 18)
+                    .background(channel.isEQEnabled ? Color.green : Color.white.opacity(0.14))
+                    .cornerRadius(3)
+                    .contentShape(Rectangle())
             }
-            .disabled(isGUIDisabled)
+            .buttonStyle(PlainButtonStyle())
 
-            if let pluginError = pluginError {
-                Text(pluginError)
-                    .font(.system(size: 10))
-                    .foregroundColor(.red)
-                    .lineLimit(3)
+            Button(action: {
+                self.channel.resetStudioEQToDefaults()
+            }) {
+                Text("0dB")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(Color.white.opacity(0.85))
+                    .frame(width: 34, height: 18)
+                    .background(Color.white.opacity(0.14))
+                    .cornerRadius(3)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainButtonStyle())
+        }
+        .frame(height: 18)
+    }
+
+    // MARK: Bottom
+
+    private var bottomSection: some View {
+        VStack(spacing: 4) {
+            if channel.index < 6 {
+                ChannelTrackShiftView(
+                    shiftBeats: channel.trackShiftBeats,
+                    isDisabled: channel.currentFile == nil,
+                    onShift: { delta in
+                        self.backend.shiftChannel(at: self.channel.index, byBeats: delta)
+                    },
+                    onReset: {
+                        self.backend.resetChannelShift(at: self.channel.index)
+                    }
+                )
+            } else {
+                Text("AUX RETURN")
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundColor(StripStyle.dimText)
+                    .frame(height: 24)
+            }
+
+            HStack(spacing: 4) {
+                muteButton
+                if channel.index < 6 {
+                    loopButton
+                }
             }
         }
+    }
+
+    private var muteButton: some View {
+        Button(action: {
+            self.channel.isMuted.toggle()
+        }) {
+            Text(channel.isMuted ? "mute" : "MUTE")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(channel.isMuted ? Color.white.opacity(0.75) : Color.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .background(channel.isMuted ? Color.white.opacity(0.14) : Color.green)
+                .cornerRadius(4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+    }
+
+    private var loopButton: some View {
+        Button(action: {
+            self.backend.toggleChannelLoop(at: self.channel.index)
+        }) {
+            Text(channel.isLooping ? "LOOP" : "loop")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(channel.isLooping ? Color.white : Color.white.opacity(0.75))
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .background(channel.isLooping ? Color.purple : Color.white.opacity(0.14))
+                .cornerRadius(4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(channel.currentFile == nil)
+        .opacity(channel.currentFile == nil ? 0.5 : 1.0)
+    }
+}
+
+// MARK: - Master Strip (9a strip)
+
+struct MasterStripView: View {
+    let pluginName: String?
+    let pluginError: String?
+    let leftMeter: ChannelMeterModel
+    let rightMeter: ChannelMeterModel
+    let onChoose: () -> Void
+    let onOpenGUI: () -> Void
+
+    private let scaleTicks: [Int] = [6, 0, -6, -12, -24, -48]
+
+    var body: some View {
+        VStack(spacing: 4) {
+            VStack(spacing: 2) {
+                HStack {
+                    Text("MASTER")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(.white)
+                    Spacer(minLength: 2)
+                }
+                Text("Main Out")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(StripStyle.dimText)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 26)
+            }
+
+            VStack(spacing: 4) {
+                StripFXSlotView(
+                    tag: "FX",
+                    name: pluginError ?? pluginName ?? "Bypass",
+                    nameColor: pluginError != nil
+                        ? StripStyle.errorText
+                        : (pluginName != nil ? StripStyle.pluginText : StripStyle.dimText),
+                    canOpenGUI: pluginName != nil,
+                    onChoose: onChoose,
+                    onOpenGUI: onOpenGUI
+                )
+                Color.clear.frame(height: StripFXSlotView.height)
+            }
+
+            StripDivider()
+
+            GeometryReader { geo in
+                self.metersContent(height: geo.size.height)
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(StripStyle.background)
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+        )
+    }
+
+    private func metersContent(height: CGFloat) -> some View {
+        let barHeight = max(60.0, height - 34.0)
+        return HStack(alignment: .bottom, spacing: 4) {
+            meterColumn(label: "L", meter: leftMeter, barHeight: barHeight)
+            scaleColumn(barHeight: barHeight)
+            meterColumn(label: "R", meter: rightMeter, barHeight: barHeight)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height, alignment: .bottom)
+    }
+
+    private func meterColumn(label: String, meter: ChannelMeterModel, barHeight: CGFloat) -> some View {
+        VStack(spacing: 2) {
+            ChannelMeterView(meter: meter, barHeight: barHeight, barWidth: 20.0, peakWidth: 36.0)
+            Text(label)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(StripStyle.dimText)
+                .frame(height: 12)
+        }
+    }
+
+    private func scaleColumn(barHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: 18)
+            ZStack(alignment: .bottom) {
+                ForEach(scaleTicks, id: \.self) { db in
+                    Text(db > 0 ? "+\(db)" : "\(db)")
+                        .font(.system(size: 7.5, weight: .semibold))
+                        .foregroundColor(StripStyle.dimText)
+                        .offset(y: 4.0 - CGFloat(Double(db + 48) / 54.0) * barHeight)
+                }
+            }
+            .frame(width: 20, height: barHeight)
+            Color.clear.frame(height: 14)
+        }
+    }
+}
+
+// MARK: - Knob (stesso design EQ per tutti)
+
+struct StripKnobView: View {
+    let label: String
+    @Binding var normValue: Double
+    let valueText: String
+    let capColor: Color
+    var labelColor: Color = Color(white: 0.62)
+    var diameter: CGFloat = 32.0
+    var isHighlighted: Bool = false
+    var isDisabled: Bool = false
+    let onReset: () -> Void
+
+    var body: some View {
+        VStack(spacing: 1) {
+            Text(label)
+                .font(.system(size: 7.5, weight: .bold))
+                .foregroundColor(labelColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+
+            knobFace
+
+            Text(valueText)
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundColor(isHighlighted ? Color.orange : Color.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .overlay(
+            KnobInputOverlay(
+                range: 0.0...1.0,
+                isDisabled: isDisabled,
+                getValue: { self.normValue },
+                setValue: { self.normValue = $0 },
+                onReset: onReset
+            )
+        )
+    }
+
+    private var knobFace: some View {
+        let capDiameter = diameter - 6.0
+        let pointerHeight = diameter * 0.30
+        let pointerOffset = -((capDiameter / 2.0) - (pointerHeight / 2.0) - 1.0)
+        let angle = -135.0 + max(0.0, min(1.0, normValue)) * 270.0
+
+        return ZStack {
+            Circle()
+                .fill(Color(white: 0.28))
+                .frame(width: diameter, height: diameter)
+
+            Circle()
+                .stroke(Color.white.opacity(0.30), lineWidth: 1.0)
+                .frame(width: diameter, height: diameter)
+
+            Circle()
+                .fill(capColor)
+                .frame(width: capDiameter, height: capDiameter)
+
+            Rectangle()
+                .fill(Color.white)
+                .frame(width: 2.2, height: pointerHeight)
+                .offset(y: pointerOffset)
+                .rotationEffect(.degrees(angle))
+        }
+        .frame(width: diameter, height: diameter)
+        .opacity(isDisabled ? 0.5 : 1.0)
+    }
+}
+
+// MARK: - Gain / Filter / Aux knobs
+
+struct ChannelKnobsView: View {
+    @ObservedObject var channel: AudioChannelStrip
+
+    var body: some View {
+        VStack(spacing: 4) {
+            SSL4000EQPanelView(channel: channel)
+
+            HStack(spacing: 0) {
+                linearKnob(
+                    label: "GAIN",
+                    value: $channel.gainValue,
+                    range: -12.0...12.0,
+                    defaultValue: 0.0,
+                    text: KnobFormat.signed(channel.gainValue)
+                )
+                linearKnob(
+                    label: "FILTER",
+                    value: $channel.filterValue,
+                    range: 0.0...100.0,
+                    defaultValue: 50.0,
+                    text: String(format: "%.0f", channel.filterValue)
+                )
+            }
+
+            HStack(spacing: 0) {
+                linearKnob(
+                    label: channel.index == 7 ? "J37 FBK" : "AUX 2",
+                    value: $channel.aux2Value,
+                    range: 0.0...100.0,
+                    defaultValue: 0.0,
+                    text: String(format: "%.0f", channel.aux2Value)
+                )
+                linearKnob(
+                    label: channel.index == 7 ? "J37 TIME" : "AUX 1",
+                    value: $channel.aux1Value,
+                    range: channel.index == 7 ? 0.0...1000.0 : 0.0...100.0,
+                    defaultValue: channel.index == 7 ? 254.0 : 0.0,
+                    text: String(format: "%.0f", channel.aux1Value)
+                )
+            }
+        }
+    }
+
+    private func linearKnob(
+        label: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        defaultValue: Double,
+        text: String
+    ) -> some View {
+        let span = max(1e-9, range.upperBound - range.lowerBound)
+        let norm = Binding<Double>(
+            get: { (value.wrappedValue - range.lowerBound) / span },
+            set: { value.wrappedValue = range.lowerBound + max(0.0, min(1.0, $0)) * span }
+        )
+
+        return StripKnobView(
+            label: label,
+            normValue: norm,
+            valueText: text,
+            capColor: StripStyle.knobAccent,
+            labelColor: Color(red: 0.75, green: 0.62, blue: 1.0),
+            diameter: 42.0,
+            onReset: { value.wrappedValue = defaultValue }
+        )
+    }
+}
+
+// MARK: - SSL 4000E EQ (4 bande, una riga ciascuna)
+
+struct SSL4000EQPanelView: View {
+    @ObservedObject var channel: AudioChannelStrip
+
+    private let knobSize: CGFloat = 32.0
+    private let hfColor = Color(red: 0.76, green: 0.16, blue: 0.18)
+    private let hmfColor = Color(red: 0.14, green: 0.50, blue: 0.24)
+    private let lmfColor = Color(red: 0.15, green: 0.44, blue: 0.78)
+    private let lfColor = Color(red: 0.58, green: 0.34, blue: 0.16)
+
+    private var eqDisabled: Bool {
+        !channel.isEQEnabled
+    }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            hfRow
+            panelDivider
+            hmfRow
+            panelDivider
+            lmfRow
+            panelDivider
+            lfRow
+        }
+        .padding(.horizontal, 2)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity)
+        .background(Color.black.opacity(0.25))
+        .cornerRadius(6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.white.opacity(0.10), lineWidth: 1.0)
+        )
+        .opacity(eqDisabled ? 0.5 : 1.0)
+    }
+
+    private var panelDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.14))
+            .frame(height: 1)
+    }
+
+    private var hfRow: some View {
+        HStack(spacing: 0) {
+            gainKnob(label: "HF", value: $channel.hfGainDB, cap: hfColor,
+                     labelColor: Color(red: 0.98, green: 0.45, blue: 0.45))
+            mappedKnob(label: "kHz", value: $channel.hfFreqHz,
+                       stops: AudioChannelStrip.hfFreqStops, defaultValue: 8000.0,
+                       cap: hfColor, format: Self.formatKHzShort)
+            bellCell(isBell: $channel.isHFBell)
+        }
+    }
+
+    private var hmfRow: some View {
+        HStack(spacing: 0) {
+            gainKnob(label: "HMF", value: $channel.hmfGainDB, cap: hmfColor,
+                     labelColor: Color(red: 0.42, green: 0.88, blue: 0.54))
+            mappedKnob(label: "kHz", value: $channel.hmfFreqHz,
+                       stops: AudioChannelStrip.hmfFreqStops, defaultValue: 3000.0,
+                       cap: hmfColor, format: Self.formatKHzShort)
+            mappedKnob(label: "Q", value: $channel.hmfQ,
+                       stops: AudioChannelStrip.sslQStops, defaultValue: 1.5,
+                       cap: hmfColor, format: Self.formatQ)
+        }
+    }
+
+    private var lmfRow: some View {
+        HStack(spacing: 0) {
+            gainKnob(label: "LMF", value: $channel.lmfGainDB, cap: lmfColor,
+                     labelColor: Color(red: 0.46, green: 0.74, blue: 1.0))
+            mappedKnob(label: "kHz", value: $channel.lmfFreqHz,
+                       stops: AudioChannelStrip.lmfFreqStops, defaultValue: 1000.0,
+                       cap: lmfColor, format: Self.formatKHzShort)
+            mappedKnob(label: "Q", value: $channel.lmfQ,
+                       stops: AudioChannelStrip.sslQStops, defaultValue: 1.5,
+                       cap: lmfColor, format: Self.formatQ)
+        }
+    }
+
+    private var lfRow: some View {
+        HStack(spacing: 0) {
+            gainKnob(label: "LF", value: $channel.lfGainDB, cap: lfColor,
+                     labelColor: Color(red: 0.92, green: 0.65, blue: 0.36))
+            mappedKnob(label: "Hz", value: $channel.lfFreqHz,
+                       stops: AudioChannelStrip.lfFreqStops, defaultValue: 100.0,
+                       cap: lfColor, format: Self.formatHz)
+            bellCell(isBell: $channel.isLFBell)
+        }
+    }
+
+    private func gainKnob(
+        label: String,
+        value: Binding<Double>,
+        cap: Color,
+        labelColor: Color
+    ) -> some View {
+        let norm = Binding<Double>(
+            get: { (max(-15.0, min(15.0, value.wrappedValue)) + 15.0) / 30.0 },
+            set: { value.wrappedValue = max(0.0, min(1.0, $0)) * 30.0 - 15.0 }
+        )
+
+        return StripKnobView(
+            label: label,
+            normValue: norm,
+            valueText: KnobFormat.signed(value.wrappedValue),
+            capColor: cap,
+            labelColor: labelColor,
+            diameter: knobSize,
+            isHighlighted: abs(value.wrappedValue) >= 0.05,
+            isDisabled: eqDisabled,
+            onReset: { value.wrappedValue = 0.0 }
+        )
+    }
+
+    private func mappedKnob(
+        label: String,
+        value: Binding<Double>,
+        stops: [(norm: Double, value: Double)],
+        defaultValue: Double,
+        cap: Color,
+        format: (Double) -> String
+    ) -> some View {
+        let norm = Binding<Double>(
+            get: { AudioChannelStrip.sslNormalize(value: value.wrappedValue, stops: stops) },
+            set: { value.wrappedValue = AudioChannelStrip.sslInterpolate(norm: $0, stops: stops) }
+        )
+
+        return StripKnobView(
+            label: label,
+            normValue: norm,
+            valueText: format(value.wrappedValue),
+            capColor: cap,
+            diameter: knobSize,
+            isDisabled: eqDisabled,
+            onReset: { value.wrappedValue = defaultValue }
+        )
+    }
+
+    private func bellCell(isBell: Binding<Bool>) -> some View {
+        VStack(spacing: 1) {
+            Text("TYPE")
+                .font(.system(size: 7.5, weight: .bold))
+                .foregroundColor(Color(white: 0.62))
+
+            Spacer(minLength: 0)
+
+            Button(action: {
+                isBell.wrappedValue.toggle()
+            }) {
+                Text(isBell.wrappedValue ? "BELL" : "SHLF")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundColor(Color.black)
+                    .frame(width: 32, height: 22)
+                    .background(
+                        isBell.wrappedValue
+                            ? Color(red: 0.96, green: 0.80, blue: 0.34)
+                            : Color(white: 0.76)
+                    )
+                    .cornerRadius(4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainButtonStyle())
+            .disabled(eqDisabled)
+
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 53)
+    }
+
+    private static func formatKHzShort(_ hz: Double) -> String {
+        let khz = hz / 1000.0
+        if khz < 1.0 {
+            return String(format: ".%02d", Int((khz * 100.0).rounded()))
+        }
+        if khz >= 10.0 {
+            return String(format: "%.1f", khz)
+        }
+        return String(format: "%.2g", khz)
+    }
+
+    private static func formatHz(_ hz: Double) -> String {
+        return String(format: "%.0f", hz.rounded())
+    }
+
+    private static func formatQ(_ q: Double) -> String {
+        if q < 1.0 {
+            return String(format: ".%02d", Int((q * 100.0).rounded()))
+        }
+        return String(format: "%.1f", q)
+    }
+}
+
+// MARK: - Fader + Meter (si adatta all'altezza disponibile)
+
+struct ChannelFaderView: View {
+    @ObservedObject var channel: AudioChannelStrip
+    private let capHeight: CGFloat = 18.0
+
+    var body: some View {
+        GeometryReader { geo in
+            self.faderContent(height: geo.size.height)
+        }
+        .frame(minHeight: 70, maxHeight: .infinity)
+    }
+
+    private func faderContent(height: CGFloat) -> some View {
+        let sliderHeight = max(44.0, height - 20.0)
+
+        return HStack(alignment: .bottom, spacing: 10) {
+            VStack(spacing: 3) {
+                Text("\(Int(channel.faderVolume * 100))%")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(StripStyle.dimText)
+                    .frame(height: 12)
+
+                faderTrack(sliderHeight: sliderHeight)
+            }
+
+            ChannelMeterView(
+                meter: channel.meterModel,
+                barHeight: sliderHeight - 3.0,
+                barWidth: 14.0,
+                peakWidth: 40.0
+            )
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height, alignment: .bottom)
+    }
+
+    private func faderTrack(sliderHeight: CGFloat) -> some View {
+        let travel = sliderHeight - capHeight
+
+        return ZStack(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.white.opacity(0.18))
+                .frame(width: 6, height: sliderHeight)
+                .cornerRadius(3)
+
+            RoundedRectangle(cornerRadius: 3)
+                .fill(Color.blue)
+                .frame(width: 32, height: capHeight)
+                .overlay(
+                    Rectangle()
+                        .fill(Color.white.opacity(0.7))
+                        .frame(width: 32, height: 1.5)
+                )
+                .offset(y: -CGFloat(channel.faderVolume) * travel)
+        }
+        .frame(width: 38, height: sliderHeight)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    let y = value.location.y - self.capHeight / 2.0
+                    let norm = 1.0 - Double(y / max(1.0, travel))
+                    self.channel.faderVolume = Float(max(0.0, min(1.0, norm)))
+                }
+        )
+    }
+}
+
+struct ChannelMeterView: View {
+    @ObservedObject var meter: ChannelMeterModel
+    var barHeight: CGFloat = 128.0
+    var barWidth: CGFloat = 10.0
+    var peakWidth: CGFloat = 46.0
+
+    private let minDB: Float = -48.0
+    private let maxDB: Float = 6.0
+
+    private var fillHeight: CGFloat {
+        guard meter.levelDB > minDB + 0.1 else { return 0.0 }
+        let clamped = max(minDB, min(maxDB, meter.levelDB))
+        let norm = CGFloat((clamped - minDB) / (maxDB - minDB))
+        return max(2.0, norm * barHeight)
+    }
+
+    private var greenThreshold: CGFloat {
+        barHeight * (47.0 / 54.0)
+    }
+
+    private var yellowSpan: CGFloat {
+        barHeight * (1.9 / 54.0)
+    }
+
+    private var redSpan: CGFloat {
+        max(0, barHeight - greenThreshold - yellowSpan)
+    }
+
+    private var zeroDBOffset: CGFloat {
+        -(barHeight * (48.0 / 54.0))
+    }
+
+    private var formattedPeakText: String {
+        if meter.peak2sDB <= -59.5 {
+            return "-∞"
+        }
+        if abs(meter.peak2sDB) < 0.05 {
+            return "0.0"
+        }
+        if meter.peak2sDB > 0.0 {
+            return String(format: "+%.1f", meter.peak2sDB)
+        }
+        return String(format: "%.1f", meter.peak2sDB)
+    }
+
+    private var peakTextColor: Color {
+        if meter.peak2sDB > 0.3 {
+            return .red
+        }
+        if meter.peak2sDB >= -0.5 {
+            return .yellow
+        }
+        if meter.peak2sDB > -59.5 {
+            return .green
+        }
+        return .secondary
+    }
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Text(formattedPeakText)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(peakTextColor)
+                .lineLimit(1)
+                .frame(width: peakWidth, height: 15)
+                .background(Color.black.opacity(0.8))
+                .cornerRadius(3)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3)
+                        .stroke(peakTextColor.opacity(0.45), lineWidth: 0.8)
+                )
+
+            ZStack(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.black.opacity(0.8))
+                    .frame(width: barWidth, height: barHeight)
+
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(Color.red)
+                        .frame(width: barWidth, height: max(0, min(redSpan, fillHeight - (greenThreshold + yellowSpan))))
+                    Rectangle()
+                        .fill(Color.yellow)
+                        .frame(width: barWidth, height: max(0, min(yellowSpan, fillHeight - greenThreshold)))
+                    Rectangle()
+                        .fill(Color.green)
+                        .frame(width: barWidth, height: max(0, min(greenThreshold, fillHeight)))
+                }
+                .cornerRadius(2)
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.6))
+                    .frame(width: barWidth + 4, height: 1)
+                    .offset(y: zeroDBOffset)
+            }
+            .frame(width: barWidth + 4, height: barHeight)
+        }
+    }
+}
+
+// MARK: - Beat Shift (una riga + pannellino)
+
+struct ChannelTrackShiftView: View {
+    let shiftBeats: Int
+    let isDisabled: Bool
+    let onShift: (Int) -> Void
+    let onReset: () -> Void
+
+    @State private var isPanelOpen: Bool = false
+
+    private var formattedShiftText: String {
+        if shiftBeats > 0 {
+            return "+\(shiftBeats)/4"
+        } else if shiftBeats < 0 {
+            return "\(shiftBeats)/4"
+        }
+        return "0"
+    }
+
+    var body: some View {
+        Button(action: {
+            self.isPanelOpen.toggle()
+        }) {
+            HStack(spacing: 4) {
+                Text("BEAT SHIFT")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundColor(StripStyle.dimText)
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
+
+                Text(formattedShiftText)
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(shiftBeats == 0 ? Color.white.opacity(0.85) : Color.orange)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 24)
+            .background(shiftBeats == 0 ? Color.white.opacity(0.08) : Color.orange.opacity(0.20))
+            .cornerRadius(4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.5 : 1.0)
+        .popover(isPresented: $isPanelOpen, arrowEdge: .top) {
+            self.panel
+        }
+    }
+
+    private var panel: some View {
+        VStack(spacing: 6) {
+            Text("BEAT SHIFT  \(formattedShiftText)")
+                .font(.system(size: 11, weight: .bold))
+
+            HStack(spacing: 4) {
+                ForEach([-16, -8, -4, -1], id: \.self) { delta in
+                    self.shiftButton(delta)
+                }
+            }
+
+            HStack(spacing: 4) {
+                ForEach([16, 8, 4, 1], id: \.self) { delta in
+                    self.shiftButton(delta)
+                }
+            }
+
+            Button(action: onReset) {
+                Text("Reset")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(shiftBeats == 0 ? Color.secondary : Color.orange)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 26)
+                    .background(
+                        shiftBeats == 0
+                            ? Color.secondary.opacity(0.10)
+                            : Color.orange.opacity(0.20)
+                    )
+                    .cornerRadius(5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainButtonStyle())
+            .disabled(shiftBeats == 0)
+        }
+        .padding(12)
+        .frame(width: 214)
+    }
+
+    private func shiftButton(_ delta: Int) -> some View {
+        Button(action: {
+            self.onShift(delta)
+        }) {
+            Text(delta > 0 ? "+\(delta)" : "\(delta)")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(Color.primary)
+                .frame(width: 46, height: 30)
+                .background(Color.secondary.opacity(0.18))
+                .cornerRadius(5)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
     }
 }
 
@@ -824,6 +1981,7 @@ private struct PlaylistStemPackRow: View {
     let packName: String
     let bpmText: String
     let hasSavedConfig: Bool
+    let hasFrozenAudio: Bool
     let isHighlighted: Bool
     let isLoaded: Bool
     let isPackPlaying: Bool
@@ -866,8 +2024,8 @@ private struct PlaylistStemPackRow: View {
     var body: some View {
         rowContent
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
             .background(rowBackgroundColor)
             .cornerRadius(6)
             .background(framePreferenceReader)
@@ -882,14 +2040,14 @@ private struct PlaylistStemPackRow: View {
     }
 
     private var rowContent: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             leftInteractiveArea
             reorderButtons
         }
     }
 
     private var leftInteractiveArea: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Text("≡")
                 .font(.system(size: 12, weight: .bold))
                 .foregroundColor(Color.secondary.opacity(0.75))
@@ -915,7 +2073,13 @@ private struct PlaylistStemPackRow: View {
                 if hasSavedConfig {
                     Text("CFG")
                         .font(.system(size: 8.5, weight: .bold))
-                        .foregroundColor(.orange)
+                        .foregroundColor(Color.orange)
+                }
+
+                if hasFrozenAudio {
+                    Text("FRZ")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(Color.blue)
                 }
 
                 statusLabel
@@ -927,13 +2091,13 @@ private struct PlaylistStemPackRow: View {
     @ViewBuilder
     private var statusLabel: some View {
         if isPackPlaying {
-            Text("In riproduzione")
-                .font(.system(size: 9, weight: .medium))
+            Text("PLAY")
+                .font(.system(size: 8.5, weight: .bold))
                 .foregroundColor(.green)
                 .lineLimit(1)
         } else if isLoaded {
-            Text(isLoadingPack ? "Caricamento..." : "Caricato")
-                .font(.system(size: 9, weight: .medium))
+            Text(isLoadingPack ? "..." : "OK")
+                .font(.system(size: 8.5, weight: .bold))
                 .foregroundColor(.blue)
                 .lineLimit(1)
         } else {
@@ -1015,60 +2179,78 @@ struct LeftTrackLoaderView: View {
     @State private var dropTargetIndex: Int? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             playlistHeaderSection
             playlistListSection
             Divider()
             novationControlPadSection
         }
-        .padding(14)
+        .padding(8)
         .background(Color.secondary.opacity(0.05))
     }
 
     @ViewBuilder
     private var playlistHeaderSection: some View {
         Text("PLAYLIST STEM PACKS")
-            .font(.system(size: 13, weight: .bold))
+            .font(.system(size: 12, weight: .bold))
 
         Text("Attivo: \(backend.loadedPackName)")
-            .font(.system(size: 11, weight: .semibold))
+            .font(.system(size: 10.5, weight: .semibold))
             .foregroundColor(.blue)
             .lineLimit(1)
 
-        HStack(spacing: 8) {
-            Button("Riscansiona") {
-                backend.scanStemPacks()
-            }
-
-            Button("Salva Config") {
-                backend.saveCurrentPackConfiguration()
-            }
-            .disabled(backend.loadedPackURL == nil || backend.isLoadingPack)
+        Button(action: {
+            backend.scanStemPacks()
+        }) {
+            Text("Riscansiona")
+                .font(.system(size: 10.5, weight: .medium))
+                .frame(maxWidth: .infinity)
         }
+        .disabled(backend.isLoadingPack || backend.isFreezingPack)
 
-        HStack(spacing: 6) {
-            Button(
-                backend.activePackTrimSeconds > 0
-                    ? String(format: "Trim Inizio (%.2fs)", backend.activePackTrimSeconds)
-                    : "Trim Inizio"
-            ) {
+        Button(action: {
+            backend.saveCurrentPackConfigurationAndFreeze()
+        }) {
+            Text(
+                backend.isFreezingPack
+                    ? "Freezing..."
+                    : (backend.operatingMode == .prepare ? "Salva + Freeze" : "Salva Config")
+            )
+            .font(.system(size: 10.5, weight: .medium))
+            .frame(maxWidth: .infinity)
+        }
+        .disabled(backend.loadedPackURL == nil || backend.isLoadingPack || backend.isFreezingPack)
+
+        HStack(spacing: 4) {
+            Button(action: {
                 backend.trimLoadedPackLeadingSilence()
+            }) {
+                Text(
+                    backend.activePackTrimSeconds > 0
+                        ? String(format: "Trim %.2fs", backend.activePackTrimSeconds)
+                        : "Trim Inizio"
+                )
+                .font(.system(size: 10.5, weight: .medium))
+                .frame(maxWidth: .infinity)
             }
-            .disabled(backend.isLoadingPack || !backend.hasAnyLoadedStem)
+            .disabled(backend.isLoadingPack || backend.isFreezingPack || !backend.hasAnyLoadedStem)
 
             if backend.activePackTrimSeconds > 0 {
-                Button("Reset") {
+                Button(action: {
                     backend.resetPackLeadingTrim()
+                }) {
+                    Text("Reset")
+                        .font(.system(size: 10.5, weight: .medium))
                 }
-                .disabled(backend.isLoadingPack)
+                .disabled(backend.isLoadingPack || backend.isFreezingPack)
             }
         }
 
         if let saveMessage = backend.packSaveMessage {
             Text(saveMessage)
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: 9.5, weight: .medium))
                 .foregroundColor(backend.packSaveIsError ? .red : .green)
-                .lineLimit(2)
+                .lineLimit(3)
         }
     }
 
@@ -1083,7 +2265,7 @@ struct LeftTrackLoaderView: View {
 
         } else {
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 4) {
                     ForEach(
                         Array(backend.availablePacks.enumerated()),
                         id: \.element.id
@@ -1158,6 +2340,7 @@ struct LeftTrackLoaderView: View {
             packName: pack.metadata.packName,
             bpmText: formattedPackBPM(displayedBPM),
             hasSavedConfig: pack.metadata.hasSavedConfig,
+            hasFrozenAudio: pack.hasFrozenAudio,
             isHighlighted: isHighlighted,
             isLoaded: isLoaded,
             isPackPlaying: isPackPlaying,
@@ -1204,96 +2387,42 @@ struct LeftTrackLoaderView: View {
 
     @ViewBuilder
     private var novationControlPadSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("CONTROLLI NOVATION")
-                .font(.system(size: 11, weight: .bold))
+        VStack(alignment: .leading, spacing: 5) {
+            Text("TRASPORTO / NOVATION")
+                .font(.system(size: 9.5, weight: .bold))
                 .foregroundColor(.secondary)
 
-            // Riga 1: Frecce Su / Giù (navigazione playlist)
-            HStack(spacing: 8) {
-                Button(action: {
+            HStack(spacing: 5) {
+                transportButton(title: "▲ Prev", color: nil, vPad: 6, disabled: backend.availablePacks.isEmpty) {
                     backend.selectPreviousPack()
-                }) {
-                    HStack(spacing: 4) {
-                        Text("▲")
-                        Text("Prev")
-                    }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.primary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(Color.secondary.opacity(0.16))
-                    .cornerRadius(6)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PlainButtonStyle())
-                .disabled(backend.availablePacks.isEmpty)
-
-                Button(action: {
+                transportButton(title: "▼ Next", color: nil, vPad: 6, disabled: backend.availablePacks.isEmpty) {
                     backend.selectNextPack()
-                }) {
-                    HStack(spacing: 4) {
-                        Text("▼")
-                        Text("Next")
-                    }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.primary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(Color.secondary.opacity(0.16))
-                    .cornerRadius(6)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PlainButtonStyle())
-                .disabled(backend.availablePacks.isEmpty)
             }
 
-            // Riga 2: Frecce < / > (Ricomincia da capo | Play/Pausa verde/rosso)
-            HStack(spacing: 8) {
-                Button(action: {
+            HStack(spacing: 5) {
+                transportButton(title: "◄ Inizio", color: nil, vPad: 8, disabled: false) {
                     backend.restartTrack()
-                }) {
-                    HStack(spacing: 4) {
-                        Text("◄")
-                        Text("Inizio")
-                    }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.primary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(Color.secondary.opacity(0.18))
-                    .cornerRadius(6)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PlainButtonStyle())
-
-                Button(action: {
+                transportButton(
+                    title: backend.isPlaying ? "► PLAY" : "► PAUSA",
+                    color: backend.isPlaying ? Color.green : Color.red,
+                    vPad: 8,
+                    disabled: false
+                ) {
                     backend.togglePlayPause()
-                }) {
-                    HStack(spacing: 4) {
-                        Text("►")
-                        Text(backend.isPlaying ? "PLAY" : "PAUSA")
-                    }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(backend.isPlaying ? Color.green : Color.red)
-                    .cornerRadius(6)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PlainButtonStyle())
             }
 
-            // Riga 3: Tasto Carica (Device - Note 105)
             Button(action: {
                 backend.loadHighlightedPack(autoPlay: false)
             }) {
-                Text(backend.isLoadingPack ? "Caricamento..." : "CARICA PACK (Device)")
-                    .font(.system(size: 11, weight: .bold))
+                Text(backend.isLoadingPack ? "Caricamento..." : "CARICA PACK")
+                    .font(.system(size: 10.5, weight: .bold))
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 7)
                     .background(
                         (backend.isLoadingPack || backend.availablePacks.isEmpty)
                             ? Color.secondary.opacity(0.35)
@@ -1305,658 +2434,37 @@ struct LeftTrackLoaderView: View {
             .buttonStyle(PlainButtonStyle())
             .disabled(backend.isLoadingPack || backend.availablePacks.isEmpty)
 
-            // 3 tasti extra sotto Device su Novation (Mute / Solo / Rec Arm)
-            VStack(spacing: 4) {
-                spareNovationSlot(label: "Mute (N106) · Libero")
-                Text("Solo (N107) · TAP BPM")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.orange)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(Color.orange.opacity(0.14))
-                    .cornerRadius(5)
-                spareNovationSlot(label: "Rec (N108) · Libero")
-            }
-        }
-    }
-
-    private func spareNovationSlot(label: String) -> some View {
-        Text(label)
-            .font(.system(size: 10, weight: .medium))
-            .foregroundColor(.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
-            .background(Color.secondary.opacity(0.08))
-            .cornerRadius(5)
-    }
-}
-
-// MARK: - Channels Scroll View
-
-struct ChannelsScrollView: View {
-    @ObservedObject var backend: LiveStemBackend
-    @ObservedObject var catalog: AUPluginCatalog = .shared
-
-    @State private var isInsertPickerPresented = false
-    @State private var insertPickerChannelIndex: Int = 0
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            HStack(spacing: 12) {
-                ForEach(backend.channels) { channel in
-                    ChannelStripContainerView(
-                        channel: channel,
-                        onLoadFile: channel.index < 6 ? {
-                            pickAudioFile(for: channel.index)
-                        } : nil,
-                        onTrackShift: channel.index < 6 ? { deltaBeats in
-                            backend.shiftChannel(at: channel.index, byBeats: deltaBeats)
-                        } : nil,
-                        onResetTrackShift: channel.index < 6 ? {
-                            backend.resetChannelShift(at: channel.index)
-                        } : nil,
-                        onToggleLoop: channel.index < 6 ? {
-                            backend.toggleChannelLoop(at: channel.index)
-                        } : nil,
-                        onChooseInsertFX: {
-                            insertPickerChannelIndex = channel.index
-                            isInsertPickerPresented = true
-                        },
-                        onOpenInsertGUI: {
-                            let forceGeneric = NSEvent.modifierFlags.contains(.option)
-                            backend.openChannelInsertGUI(
-                                at: channel.index,
-                                forceGeneric: forceGeneric
-                            )
-                        }
-                    )
-                }
-            }
-            .padding(.vertical, 4)
-        }
-        .sheet(isPresented: $isInsertPickerPresented) {
-            AUPluginPickerModal(
-                slotTitle: "CH \(insertPickerChannelIndex + 1) INSERT",
-                catalog: catalog,
-                allowNone: true
-            ) { choice in
-                switch choice {
-                case .none:
-                    backend.clearChannelInsert(at: insertPickerChannelIndex)
-
-                case .builtIn(let type):
-                    backend.setChannelInsertBuiltIn(at: insertPickerChannelIndex, type: type)
-
-                case .audioUnit(let component):
-                    backend.setChannelInsertPlugin(at: insertPickerChannelIndex, component: component)
-                }
-            }
-            .frame(width: 620, height: 540)
-        }
-    }
-
-    private func pickAudioFile(for channelIndex: Int) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        backend.loadSingleChannelFile(at: channelIndex, url: url)
-    }
-}
-
-// MARK: - Channel Strip Container View
-
-struct ChannelStripContainerView: View {
-    @ObservedObject var channel: AudioChannelStrip
-    let onLoadFile: (() -> Void)?
-    let onTrackShift: ((Int) -> Void)?
-    let onResetTrackShift: (() -> Void)?
-    let onToggleLoop: (() -> Void)?
-    let onChooseInsertFX: () -> Void
-    let onOpenInsertGUI: () -> Void
-
-    var body: some View {
-        VStack(spacing: 4) {
-            channelHeader
-            Divider()
-            ChannelKnobsView(channel: channel)
-            Divider()
-            ChannelFaderView(channel: channel)
-            Divider()
-            if let onTrackShift = onTrackShift,
-               let onResetTrackShift = onResetTrackShift {
-                ChannelTrackShiftView(
-                    shiftBeats: channel.trackShiftBeats,
-                    isDisabled: channel.currentFile == nil,
-                    onShift: onTrackShift,
-                    onReset: onResetTrackShift
-                )
-            } else {
-                VStack {
-                    Text("AUX Return")
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundColor(.secondary)
-                }
-                .frame(height: 67)
-            }
-            Divider()
-            ChannelButtonsView(
-                channel: channel,
-                onToggleLoop: onToggleLoop,
-                onChooseInsertFX: onChooseInsertFX,
-                onOpenInsertGUI: onOpenInsertGUI
-            )
-        }
-        .padding(8)
-        .frame(width: 126, height: 736)
-        .background(Color.secondary.opacity(0.06))
-        .cornerRadius(10)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(
-                    Color.secondary.opacity(0.2),
-                    lineWidth: 1.5
-                )
-        )
-    }
-
-    private var channelHeader: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 4) {
-                Text("CH \(channel.index + 1)")
-                    .font(.system(size: 12, weight: .bold))
-
-                Spacer(minLength: 2)
-
-                if let onLoadFile = onLoadFile {
-                    Button(action: onLoadFile) {
-                        Text("+WAV")
-                            .font(.system(size: 9, weight: .semibold))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.16))
-                            .foregroundColor(.blue)
-                            .cornerRadius(4)
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                } else {
-                    Text("AUX")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            Text(channel.displayName)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(
-                    channel.index < 6 && channel.currentFile != nil
-                        ? .primary
-                        : .secondary
-                )
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-                .minimumScaleFactor(0.75)
+            Text("Solo (N107) · TAP BPM")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(.orange)
                 .frame(maxWidth: .infinity)
-                .frame(height: 30)
+                .padding(.vertical, 3)
+                .background(Color.orange.opacity(0.14))
+                .cornerRadius(5)
         }
     }
-}
 
-// MARK: - Channel Knobs Section
-
-struct ChannelKnobsView: View {
-    @ObservedObject var channel: AudioChannelStrip
-
-    var body: some View {
-        VStack(spacing: 2) {
-            KnobControlView(
-                title: "Gain",
-                value: $channel.gainValue,
-                range: -12...12,
-                defaultValue: 0.0
-            )
-
-            KnobControlView(
-                title: "High",
-                value: $channel.highValue,
-                range: -12...12,
-                defaultValue: 0.0
-            )
-
-            KnobControlView(
-                title: "Mid",
-                value: $channel.midValue,
-                range: -12...12,
-                defaultValue: 0.0
-            )
-
-            KnobControlView(
-                title: "Low",
-                value: $channel.lowValue,
-                range: -12...12,
-                defaultValue: 0.0
-            )
-
-            KnobControlView(
-                title: channel.index == 7 ? "J37 Fbk" : "Aux2",
-                value: $channel.aux2Value,
-                range: 0...100,
-                defaultValue: 0.0
-            )
-
-            KnobControlView(
-                title: channel.index == 7 ? "J37 Time" : "Aux1",
-                value: $channel.aux1Value,
-                range: channel.index == 7 ? 0...1000 : 0...100,
-                defaultValue: channel.index == 7 ? 254.0 : 0.0
-            )
-
-            KnobControlView(
-                title: "Filter",
-                value: $channel.filterValue,
-                range: 0...100,
-                defaultValue: 50.0
-            )
-        }
-    }
-}
-
-// MARK: - Single Knob Control Component
-
-struct KnobControlView: View {
-    let title: String
-
-    @Binding var value: Double
-
-    let range: ClosedRange<Double>
-    let defaultValue: Double
-
-    var body: some View {
-        VStack(spacing: 2) {
-            HStack(spacing: 2) {
-                Text(title)
-                    .font(.system(size: 9, weight: .bold))
-
-                Spacer()
-
-                Text(String(format: "%.0f", value))
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(.blue)
-            }
-            .frame(width: 95)
-
-            ZStack {
-                Circle()
-                    .stroke(
-                        Color.secondary.opacity(0.3),
-                        lineWidth: 3
-                    )
-                    .frame(width: 28, height: 28)
-
-                Rectangle()
-                    .fill(Color.blue)
-                    .frame(width: 2, height: 8)
-                    .offset(y: -6.5)
-                    .rotationEffect(
-                        .degrees(angleForValue(value))
-                    )
-            }
-            .frame(width: 30, height: 30)
-        }
-        .padding(.vertical, 0.5)
-        .contentShape(Rectangle())
-        .overlay(
-            KnobInputOverlay(
-                range: range,
-                getValue: { self.value },
-                setValue: { self.value = $0 },
-                onReset: { self.value = self.defaultValue }
-            )
-        )
-    }
-
-    private func angleForValue(_ val: Double) -> Double {
-        let percentage =
-            (val - range.lowerBound) /
-            (range.upperBound - range.lowerBound)
-
-        return -135.0 + (percentage * 270.0)
-    }
-}
-
-// MARK: - Channel Fader & dB Meter Section
-
-struct ChannelFaderView: View {
-    @ObservedObject var channel: AudioChannelStrip
-    private let sliderHeight: CGFloat = 98.0
-
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            VStack(spacing: 2) {
-                Text("\(Int(channel.faderVolume * 100))%")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.secondary)
-                    .frame(height: 14)
-
-                ZStack(alignment: .bottom) {
-                    Rectangle()
-                        .fill(Color.secondary.opacity(0.3))
-                        .frame(width: 6, height: sliderHeight)
-
-                    Rectangle()
-                        .fill(Color.blue)
-                        .frame(width: 28, height: 14)
-                        .cornerRadius(3)
-                        .offset(y: -CGFloat(channel.faderVolume) * (sliderHeight - 14.0))
-                }
-                .frame(width: 36, height: sliderHeight)
+    private func transportButton(
+        title: String,
+        color: Color?,
+        vPad: CGFloat,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundColor(color != nil ? Color.white : Color.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, vPad)
+                .background(color ?? Color.secondary.opacity(0.16))
+                .cornerRadius(6)
                 .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            let localY = max(
-                                0,
-                                min(sliderHeight, value.location.y)
-                            )
-
-                            let newNorm = 1.0 - Double(
-                                localY / sliderHeight
-                            )
-
-                            channel.faderVolume = Float(newNorm)
-                        }
-                )
-            }
-
-            ChannelMeterView(meter: channel.meterModel, barHeight: 96.0)
-        }
-    }
-}
-
-struct ChannelMeterView: View {
-    @ObservedObject var meter: ChannelMeterModel
-    var barHeight: CGFloat = 128.0
-
-    private let barWidth: CGFloat = 10.0
-    private let minDB: Float = -48.0
-    private let maxDB: Float = 6.0
-
-    private var fillHeight: CGFloat {
-        guard meter.levelDB > minDB + 0.1 else { return 0.0 }
-        let clamped = max(minDB, min(maxDB, meter.levelDB))
-        let norm = CGFloat((clamped - minDB) / (maxDB - minDB))
-        return max(2.0, norm * barHeight)
-    }
-
-    private var greenThreshold: CGFloat {
-        barHeight * (47.0 / 54.0)
-    }
-
-    private var yellowSpan: CGFloat {
-        barHeight * (1.9 / 54.0)
-    }
-
-    private var redSpan: CGFloat {
-        max(0, barHeight - greenThreshold - yellowSpan)
-    }
-
-    private var zeroDBOffset: CGFloat {
-        -(barHeight * (48.0 / 54.0))
-    }
-
-    private var formattedPeakText: String {
-        if meter.peak2sDB <= -59.5 {
-            return "-∞"
-        }
-        if abs(meter.peak2sDB) < 0.05 {
-            return "0.0"
-        }
-        if meter.peak2sDB > 0.0 {
-            return String(format: "+%.1f", meter.peak2sDB)
-        }
-        return String(format: "%.1f", meter.peak2sDB)
-    }
-
-    private var peakTextColor: Color {
-        if meter.peak2sDB > 0.3 {
-            return .red
-        }
-        if meter.peak2sDB >= -0.5 {
-            return .yellow
-        }
-        if meter.peak2sDB > -59.5 {
-            return .green
-        }
-        return .secondary
-    }
-
-    var body: some View {
-        VStack(spacing: 3) {
-            Text(formattedPeakText)
-                .font(.system(size: 9, weight: .bold))
-                .foregroundColor(peakTextColor)
-                .lineLimit(1)
-                .frame(width: 46, height: 15)
-                .background(Color.black.opacity(0.8))
-                .cornerRadius(3)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 3)
-                        .stroke(peakTextColor.opacity(0.45), lineWidth: 0.8)
-                )
-
-            ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.black.opacity(0.8))
-                    .frame(width: barWidth, height: barHeight)
-
-                VStack(spacing: 0) {
-                    Rectangle()
-                        .fill(Color.red)
-                        .frame(width: barWidth, height: max(0, min(redSpan, fillHeight - (greenThreshold + yellowSpan))))
-                    Rectangle()
-                        .fill(Color.yellow)
-                        .frame(width: barWidth, height: max(0, min(yellowSpan, fillHeight - greenThreshold)))
-                    Rectangle()
-                        .fill(Color.green)
-                        .frame(width: barWidth, height: max(0, min(greenThreshold, fillHeight)))
-                }
-                .cornerRadius(2)
-
-                Rectangle()
-                    .fill(Color.white.opacity(0.6))
-                    .frame(width: barWidth + 4, height: 1)
-                    .offset(y: zeroDBOffset)
-            }
-            .frame(width: barWidth + 4, height: barHeight)
-        }
-    }
-}
-
-// MARK: - Channel Track Shift Section
-
-struct ChannelTrackShiftView: View {
-    let shiftBeats: Int
-    let isDisabled: Bool
-    let onShift: (Int) -> Void
-    let onReset: () -> Void
-
-    private var formattedShiftText: String {
-        if shiftBeats > 0 {
-            return "+\(shiftBeats)/4"
-        } else if shiftBeats < 0 {
-            return "\(shiftBeats)/4"
-        }
-        return "0"
-    }
-
-    var body: some View {
-        VStack(spacing: 2) {
-            HStack(spacing: 4) {
-                Text("Shift")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(.secondary)
-
-                Spacer(minLength: 2)
-
-                Text(formattedShiftText)
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(shiftBeats == 0 ? .secondary : .orange)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(
-                        shiftBeats == 0
-                            ? Color.secondary.opacity(0.12)
-                            : Color.orange.opacity(0.18)
-                    )
-                    .cornerRadius(3)
-            }
-            .frame(height: 14)
-
-            HStack(spacing: 2) {
-                shiftButton(delta: -16, label: "-16")
-                shiftButton(delta: -8, label: "-8")
-                shiftButton(delta: -4, label: "-4")
-                shiftButton(delta: -1, label: "-1")
-            }
-
-            HStack(spacing: 2) {
-                shiftButton(delta: 1, label: "+1")
-                shiftButton(delta: 4, label: "+4")
-                shiftButton(delta: 8, label: "+8")
-                shiftButton(delta: 16, label: "+16")
-            }
-
-            Button(action: onReset) {
-                Text("Reset")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundColor(shiftBeats == 0 ? Color.secondary : Color.orange)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 15)
-                    .background(
-                        shiftBeats == 0
-                            ? Color.secondary.opacity(0.10)
-                            : Color.orange.opacity(0.18)
-                    )
-                    .cornerRadius(3)
-            }
-            .buttonStyle(PlainButtonStyle())
-            .disabled(shiftBeats == 0)
-        }
-        .frame(height: 67)
-        .opacity(isDisabled ? 0.55 : 1.0)
-    }
-
-    private func shiftButton(delta: Int, label: String) -> some View {
-        Button(action: {
-            onShift(delta)
-        }) {
-            Text(label)
-                .font(.system(size: 8.5, weight: .bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .foregroundColor(Color.primary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 2)
-                .background(Color.secondary.opacity(0.16))
-                .cornerRadius(3)
         }
         .buttonStyle(PlainButtonStyle())
-        .disabled(isDisabled)
-    }
-}
-
-// MARK: - Channel Buttons Section
-
-struct ChannelButtonsView: View {
-    @ObservedObject var channel: AudioChannelStrip
-    let onToggleLoop: (() -> Void)?
-    let onChooseInsertFX: () -> Void
-    let onOpenInsertGUI: () -> Void
-
-    var body: some View {
-        VStack(spacing: 3) {
-            Button(channel.isMuted ? "mute" : "MUTE") {
-                channel.isMuted.toggle()
-            }
-            .font(.system(size: 10, weight: .bold))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
-            .foregroundColor(
-                !channel.isMuted ? Color.white : Color.primary
-            )
-            .background(
-                !channel.isMuted
-                    ? Color.green
-                    : Color.secondary.opacity(0.15)
-            )
-            .cornerRadius(4)
-
-            if let onToggleLoop = onToggleLoop {
-                Button(action: onToggleLoop) {
-                    Text(channel.isLooping ? "LOOP ON" : "loop")
-                        .font(.system(size: 10, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .foregroundColor(
-                            channel.isLooping ? Color.white : Color.primary
-                        )
-                        .background(
-                            channel.isLooping
-                                ? Color.purple
-                                : Color.secondary.opacity(0.15)
-                        )
-                        .cornerRadius(4)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PlainButtonStyle())
-                .disabled(channel.currentFile == nil)
-                .opacity(channel.currentFile == nil ? 0.55 : 1.0)
-            }
-
-            Button(channel.isInsertActive ? "FX ON" : "fx off") {
-                channel.isInsertActive.toggle()
-            }
-            .font(.system(size: 10, weight: .bold))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
-            .foregroundColor(
-                channel.isInsertActive ? Color.white : Color.primary
-            )
-            .background(
-                channel.isInsertActive
-                    ? Color.orange
-                    : Color.secondary.opacity(0.15)
-            )
-            .cornerRadius(4)
-
-            Text(channel.insertPluginError ?? channel.insertPluginName ?? "Nessun FX")
-                .font(.system(size: 9, weight: .medium))
-                .foregroundColor(
-                    channel.insertPluginError != nil
-                        ? .red
-                        : (channel.insertPluginName != nil ? .blue : .secondary)
-                )
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(height: 13)
-
-            HStack(spacing: 4) {
-                Button(action: onChooseInsertFX) {
-                    Text("+FX")
-                        .font(.system(size: 9, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                }
-
-                Button(action: onOpenInsertGUI) {
-                    Text("GUI")
-                        .font(.system(size: 9, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .disabled(channel.insertPluginName == nil)
-            }
-        }
+        .disabled(disabled)
     }
 }
 
@@ -1966,6 +2474,7 @@ struct ChannelButtonsView: View {
 
 struct KnobInputOverlay: NSViewRepresentable {
     let range: ClosedRange<Double>
+    var isDisabled: Bool = false
     let getValue: () -> Double
     let setValue: (Double) -> Void
     let onReset: () -> Void
@@ -1985,6 +2494,7 @@ struct KnobInputOverlay: NSViewRepresentable {
 
     private func updateHandlers(on view: KnobInputNSView) {
         view.range = range
+        view.isDisabled = isDisabled
         view.getValue = getValue
         view.setValue = setValue
         view.onReset = onReset
@@ -1993,6 +2503,7 @@ struct KnobInputOverlay: NSViewRepresentable {
 
 final class KnobInputNSView: NSView {
     var range: ClosedRange<Double> = 0...100
+    var isDisabled: Bool = false
     var getValue: (() -> Double)?
     var setValue: ((Double) -> Void)?
     var onReset: (() -> Void)?
@@ -2003,10 +2514,12 @@ final class KnobInputNSView: NSView {
     override var isOpaque: Bool { false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        return true
+        return !isDisabled
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isDisabled else { return }
+
         if event.clickCount == 2 {
             dragStartValue = nil
             onReset?()
@@ -2018,7 +2531,7 @@ final class KnobInputNSView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let startVal = dragStartValue else { return }
+        guard !isDisabled, let startVal = dragStartValue else { return }
 
         let span = range.upperBound - range.lowerBound
         let sensitivity = span / 150.0
@@ -2035,6 +2548,11 @@ final class KnobInputNSView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard !isDisabled else {
+            super.scrollWheel(with: event)
+            return
+        }
+
         let delta = Double(event.deltaY)
 
         if abs(delta) > 0.01 {

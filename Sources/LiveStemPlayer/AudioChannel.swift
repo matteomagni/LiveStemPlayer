@@ -116,9 +116,19 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     @Published var displayName: String
 
     let player = AVAudioPlayerNode()
-    let eqNode = AVAudioUnitEQ(numberOfBands: 4)
+    let eqNode = AVAudioUnitEQ(numberOfBands: 5)
 
-    // Mandate indipendenti, Insert FX seriale e fader post-mute
+    // Pre-Insert FX seriale in alto (post-EQ, pre-MuteGate, incluso nel freeze)
+    let preInsertInputAdapter = AVAudioMixerNode()
+    let preInsertOutputAdapter = AVAudioMixerNode()
+    var preInsertFXNode: AVAudioUnit?
+    var preInsertInputFormat: AVAudioFormat?
+    var preInsertOutputFormat: AVAudioFormat?
+    @Published var preInsertPluginName: String?
+    @Published var preInsertPluginError: String?
+    var preInsertLoadRequestID = UUID()
+
+    // Mandate indipendenti, Insert Pad FX seriale e fader post-mute
     let insertInputAdapter = AVAudioMixerNode()
     let insertOutputAdapter = AVAudioMixerNode()
     var insertFXNode: AVAudioUnit?
@@ -231,28 +241,124 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         }
     }
 
-    // INSERT FX seriale (post-mute, pre-fader e pre-AUX)
+    // PRE-INSERT FX seriale in alto (compressori/dinamiche, freezato in Live-Set)
+    @Published var isPreInsertActive: Bool = true {
+        didSet {
+            applyPreInsertBypassState()
+            onPreInsertParamsChanged?()
+        }
+    }
+
+    // INSERT FX seriale sul Pad in basso (post-mute, pre-fader e pre-AUX, NON freezato)
     @Published var isInsertActive: Bool = false {
         didSet {
             applyInsertBypassState()
         }
     }
 
-    // Controlli EQ
+    @Published var isUsingFrozenAudio: Bool = false
+
+    var onPreInsertParamsChanged: (() -> Void)?
+    var onStudioEQParamsChanged: (() -> Void)?
+
+    // Controlli EQ SSL 4000E (HF, HMF, LMF, LF + ON/OFF, sempre live)
+    @Published var isEQEnabled: Bool = true {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
     @Published var gainValue: Double = 0.0 {
         didSet { applyEQSettings() }
     }
 
-    @Published var highValue: Double = 0.0 {
-        didSet { applyEQSettings() }
+    // HF (Red): -15..+15 dB, 1.5..16 kHz, Shelf (default) o Bell
+    @Published var hfGainDB: Double = 0.0 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
     }
 
-    @Published var midValue: Double = 0.0 {
-        didSet { applyEQSettings() }
+    @Published var hfFreqHz: Double = 8000.0 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
     }
 
-    @Published var lowValue: Double = 0.0 {
-        didSet { applyEQSettings() }
+    @Published var isHFBell: Bool = false {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
+    // HMF (Green): -15..+15 dB, 0.6..7 kHz, Q 3.0..0.5
+    @Published var hmfGainDB: Double = 0.0 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
+    @Published var hmfFreqHz: Double = 3000.0 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
+    @Published var hmfQ: Double = 1.5 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
+    // LMF (Blue): -15..+15 dB, 0.2..2.5 kHz, Q 3.0..0.5
+    @Published var lmfGainDB: Double = 0.0 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
+    @Published var lmfFreqHz: Double = 1000.0 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
+    @Published var lmfQ: Double = 1.5 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
+    // LF (Brown): -15..+15 dB, 30..450 Hz, Shelf (default) o Bell
+    @Published var lfGainDB: Double = 0.0 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
+    @Published var lfFreqHz: Double = 100.0 {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
+    }
+
+    @Published var isLFBell: Bool = false {
+        didSet {
+            applyEQSettings()
+            onStudioEQParamsChanged?()
+        }
     }
 
     // Mandate AUX indipendenti (0–100)
@@ -373,6 +479,10 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         faderMixerNode.outputVolume = faderVolume
     }
 
+    func applyPreInsertBypassState() {
+        preInsertFXNode?.auAudioUnit.shouldBypassEffect = !isPreInsertActive
+    }
+
     func applyInsertBypassState() {
         insertFXNode?.auAudioUnit.shouldBypassEffect = !isInsertActive
     }
@@ -381,6 +491,9 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         player.volume = 1.0
         appliedMuteGateVolume = -1.0
         updateMuteGateVolume()
+        preInsertInputAdapter.outputVolume = 1.0
+        preInsertOutputAdapter.outputVolume = 1.0
+        applyPreInsertBypassState()
         insertInputAdapter.outputVolume = 1.0
         insertOutputAdapter.outputVolume = 1.0
         applyInsertBypassState()
@@ -456,33 +569,210 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         tapGlitchTracker.flushAndLogIfNeeded()
     }
 
-    // MARK: - EQ
+    // MARK: - SSL 4000E EQ (HF, HMF, LMF, LF + Live Sweep Filter su band[4])
+
+    static let hfFreqStops: [(norm: Double, value: Double)] = [
+        (0.0, 1500.0), (1.0 / 6.0, 2000.0), (2.0 / 6.0, 5000.0),
+        (0.5, 8000.0), (4.0 / 6.0, 10000.0), (5.0 / 6.0, 14000.0), (1.0, 16000.0)
+    ]
+
+    static let hmfFreqStops: [(norm: Double, value: Double)] = [
+        (0.0, 600.0), (1.0 / 6.0, 800.0), (2.0 / 6.0, 1500.0),
+        (0.5, 3000.0), (4.0 / 6.0, 4500.0), (5.0 / 6.0, 6000.0), (1.0, 7000.0)
+    ]
+
+    static let lmfFreqStops: [(norm: Double, value: Double)] = [
+        (0.0, 200.0), (1.0 / 6.0, 300.0), (2.0 / 6.0, 800.0),
+        (0.5, 1000.0), (4.0 / 6.0, 1500.0), (5.0 / 6.0, 2000.0), (1.0, 2500.0)
+    ]
+
+    static let lfFreqStops: [(norm: Double, value: Double)] = [
+        (0.0, 30.0), (0.17, 50.0), (0.34, 100.0),
+        (0.50, 200.0), (0.75, 300.0), (1.0, 450.0)
+    ]
+
+    static let sslQStops: [(norm: Double, value: Double)] = [
+        (0.0, 3.0), (0.25, 2.0), (0.50, 1.5), (0.75, 1.0), (1.0, 0.5)
+    ]
+
+    static func sslInterpolate(norm: Double, stops: [(norm: Double, value: Double)]) -> Double {
+        guard let first = stops.first, let last = stops.last else { return 0.0 }
+        let clamped = max(0.0, min(1.0, norm))
+        if clamped <= first.norm { return first.value }
+        if clamped >= last.norm { return last.value }
+        for i in 0..<(stops.count - 1) {
+            let p0 = stops[i]
+            let p1 = stops[i + 1]
+            if clamped >= p0.norm && clamped <= p1.norm {
+                let span = max(1e-9, p1.norm - p0.norm)
+                let t = (clamped - p0.norm) / span
+                return p0.value + t * (p1.value - p0.value)
+            }
+        }
+        return last.value
+    }
+
+    static func sslNormalize(value: Double, stops: [(norm: Double, value: Double)]) -> Double {
+        guard let first = stops.first, let last = stops.last else { return 0.5 }
+        let isDescending = last.value < first.value
+        if isDescending {
+            let clamped = max(last.value, min(first.value, value))
+            if clamped >= first.value { return first.norm }
+            if clamped <= last.value { return last.norm }
+            for i in 0..<(stops.count - 1) {
+                let p0 = stops[i]
+                let p1 = stops[i + 1]
+                if clamped <= p0.value && clamped >= p1.value {
+                    let span = p0.value - p1.value
+                    let t = span > 1e-9 ? (p0.value - clamped) / span : 0.0
+                    return p0.norm + t * (p1.norm - p0.norm)
+                }
+            }
+            return last.norm
+        } else {
+            let clamped = max(first.value, min(last.value, value))
+            if clamped <= first.value { return first.norm }
+            if clamped >= last.value { return last.norm }
+            for i in 0..<(stops.count - 1) {
+                let p0 = stops[i]
+                let p1 = stops[i + 1]
+                if clamped >= p0.value && clamped <= p1.value {
+                    let span = p1.value - p0.value
+                    let t = span > 1e-9 ? (clamped - p0.value) / span : 0.0
+                    return p0.norm + t * (p1.norm - p0.norm)
+                }
+            }
+            return last.norm
+        }
+    }
+
+    static func qFactor(fromBandwidth bandwidth: Double) -> Double {
+        let clampedBW = max(0.05, min(5.0, bandwidth))
+        return 1.0 / (2.0 * sinh(log(2.0) * 0.5 * clampedBW))
+    }
+
+    static func bandwidth(fromQFactor q: Double) -> Double {
+        let clampedQ = max(0.2, min(12.0, q))
+        return max(0.05, min(5.0, (2.0 / log(2.0)) * asinh(1.0 / (2.0 * clampedQ))))
+    }
+
+    func resetStudioEQToDefaults() {
+        isEQEnabled = true
+        lfGainDB = 0.0
+        lfFreqHz = 100.0
+        isLFBell = false
+        lmfGainDB = 0.0
+        lmfFreqHz = 1000.0
+        lmfQ = 1.5
+        hmfGainDB = 0.0
+        hmfFreqHz = 3000.0
+        hmfQ = 1.5
+        hfGainDB = 0.0
+        hfFreqHz = 8000.0
+        isHFBell = false
+    }
+
+    func resetStudioEQForLiveSetInitialState() {
+        isEQEnabled = false
+        lfGainDB = 0.0
+        lfFreqHz = 100.0
+        isLFBell = false
+        lmfGainDB = 0.0
+        lmfFreqHz = 1000.0
+        lmfQ = 1.5
+        hmfGainDB = 0.0
+        hmfFreqHz = 3000.0
+        hmfQ = 1.5
+        hfGainDB = 0.0
+        hfFreqHz = 8000.0
+        isHFBell = false
+    }
+
+    static func configureSSL4000EQBands(
+        on targetEQNode: AVAudioUnitEQ,
+        isEQEnabled: Bool,
+        lfGainDB: Double,
+        lfFreqHz: Double,
+        isLFBell: Bool,
+        lmfGainDB: Double,
+        lmfFreqHz: Double,
+        lmfQ: Double,
+        hmfGainDB: Double,
+        hmfFreqHz: Double,
+        hmfQ: Double,
+        hfGainDB: Double,
+        hfFreqHz: Double,
+        isHFBell: Bool
+    ) {
+        guard targetEQNode.bands.count >= 4 else { return }
+
+        // Band 0: LF (30..450 Hz, -15..+15 dB, Shelf / Bell)
+        let lf = targetEQNode.bands[0]
+        lf.filterType = isLFBell ? .parametric : .lowShelf
+        lf.frequency = Float(max(30.0, min(450.0, lfFreqHz)))
+        lf.bandwidth = 1.2
+        lf.gain = Float(max(-15.0, min(15.0, lfGainDB)))
+        lf.bypass = !isEQEnabled || abs(lfGainDB) < 0.01
+
+        // Band 1: LMF (200..2500 Hz, -15..+15 dB, Q 0.5..3.0)
+        let lmf = targetEQNode.bands[1]
+        lmf.filterType = .parametric
+        lmf.frequency = Float(max(200.0, min(2500.0, lmfFreqHz)))
+        lmf.bandwidth = Float(bandwidth(fromQFactor: max(0.5, min(3.0, lmfQ))))
+        lmf.gain = Float(max(-15.0, min(15.0, lmfGainDB)))
+        lmf.bypass = !isEQEnabled || abs(lmfGainDB) < 0.01
+
+        // Band 2: HMF (600..7000 Hz, -15..+15 dB, Q 0.5..3.0)
+        let hmf = targetEQNode.bands[2]
+        hmf.filterType = .parametric
+        hmf.frequency = Float(max(600.0, min(7000.0, hmfFreqHz)))
+        hmf.bandwidth = Float(bandwidth(fromQFactor: max(0.5, min(3.0, hmfQ))))
+        hmf.gain = Float(max(-15.0, min(15.0, hmfGainDB)))
+        hmf.bypass = !isEQEnabled || abs(hmfGainDB) < 0.01
+
+        // Band 3: HF (1500..16000 Hz, -15..+15 dB, Shelf / Bell)
+        let hf = targetEQNode.bands[3]
+        hf.filterType = isHFBell ? .parametric : .highShelf
+        hf.frequency = Float(max(1500.0, min(16000.0, hfFreqHz)))
+        hf.bandwidth = 1.2
+        hf.gain = Float(max(-15.0, min(15.0, hfGainDB)))
+        hf.bypass = !isEQEnabled || abs(hfGainDB) < 0.01
+    }
 
     private func setupEQBands() {
-        eqNode.bypass = false
+        eqNode.bypass = true
         eqNode.globalGain = 0.0
 
-        let low = eqNode.bands[0]
-        low.filterType = .lowShelf
-        low.frequency = 80.0
-        low.gain = 0.0
-        low.bypass = false
+        let lf = eqNode.bands[0]
+        lf.filterType = .lowShelf
+        lf.frequency = 100.0
+        lf.bandwidth = 1.2
+        lf.gain = 0.0
+        lf.bypass = true
 
-        let mid = eqNode.bands[1]
-        mid.filterType = .parametric
-        mid.frequency = 1000.0
-        mid.bandwidth = 1.0
-        mid.gain = 0.0
-        mid.bypass = false
+        let lmf = eqNode.bands[1]
+        lmf.filterType = .parametric
+        lmf.frequency = 1000.0
+        lmf.bandwidth = Float(Self.bandwidth(fromQFactor: 1.5))
+        lmf.gain = 0.0
+        lmf.bypass = true
 
-        let high = eqNode.bands[2]
-        high.filterType = .highShelf
-        high.frequency = 8000.0
-        high.gain = 0.0
-        high.bypass = false
+        let hmf = eqNode.bands[2]
+        hmf.filterType = .parametric
+        hmf.frequency = 3000.0
+        hmf.bandwidth = Float(Self.bandwidth(fromQFactor: 1.5))
+        hmf.gain = 0.0
+        hmf.bypass = true
 
-        // Quarta banda riservata al Filter
-        eqNode.bands[3].bypass = true
+        let hf = eqNode.bands[3]
+        hf.filterType = .highShelf
+        hf.frequency = 8000.0
+        hf.bandwidth = 1.2
+        hf.gain = 0.0
+        hf.bypass = true
+
+        // Quinta banda (index 4) riservata al Filter live DJ (Row 3 MIDI)
+        eqNode.bands[4].bypass = true
         appliedFilterBypass = true
         appliedFilterType = nil
         appliedFilterBandwidth = -1.0
@@ -491,21 +781,54 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     }
 
     func applyEQSettings() {
-        eqNode.bands[0].gain = Float(lowValue)
-        eqNode.bands[1].gain = Float(midValue)
-        eqNode.bands[2].gain = Float(highValue)
+        guard eqNode.bands.count >= 5 else { return }
 
-        // Unity gain a 0 dB sul Gain knob (senza attenuazione fissa di -12 dB).
-        eqNode.globalGain = Float(gainValue)
+        Self.configureSSL4000EQBands(
+            on: eqNode,
+            isEQEnabled: isEQEnabled,
+            lfGainDB: lfGainDB,
+            lfFreqHz: lfFreqHz,
+            isLFBell: isLFBell,
+            lmfGainDB: lmfGainDB,
+            lmfFreqHz: lmfFreqHz,
+            lmfQ: lmfQ,
+            hmfGainDB: hmfGainDB,
+            hmfFreqHz: hmfFreqHz,
+            hmfQ: hmfQ,
+            hfGainDB: hfGainDB,
+            hfFreqHz: hfFreqHz,
+            isHFBell: isHFBell
+        )
+
+        // Unity gain a 0 dB sul Gain knob (sempre live).
+        eqNode.globalGain = Float(max(-12.0, min(12.0, gainValue)))
+
+        updateMasterEQNodeBypassState()
+    }
+
+    private func updateMasterEQNodeBypassState() {
+        let studioEQActive = isEQEnabled
+        let hasActiveStudioBand = studioEQActive && (
+            abs(lfGainDB) >= 0.01 ||
+            abs(lmfGainDB) >= 0.01 ||
+            abs(hmfGainDB) >= 0.01 ||
+            abs(hfGainDB) >= 0.01
+        )
+        let hasActiveGain = abs(gainValue) >= 0.01
+        let hasLiveFilter = !appliedFilterBypass
+        let targetBypass = !(hasActiveStudioBand || hasActiveGain || hasLiveFilter)
+        if eqNode.bypass != targetBypass {
+            eqNode.bypass = targetBypass
+        }
     }
 
     // MARK: - Filter
 
     func applyFilter() {
-        guard eqNode.bands.count > 3 else { return }
+        guard eqNode.bands.count > 4 else { return }
 
         let startTicks = HostTimeClock.nowTicks()
-        let filterBand = eqNode.bands[3]
+        let filterBand = eqNode.bands[4]
         let val = min(100.0, max(0.0, filterValue))
         let newMode: FilterLogMode
         var resolvedFreq: Float = 0.0
@@ -517,11 +840,13 @@ class AudioChannelStrip: ObservableObject, Identifiable {
                 appliedFilterBypass = true
             }
             updateMuteGateVolume()
+            updateMasterEQNodeBypassState()
         } else {
             if appliedFilterBypass {
                 filterBand.bypass = false
                 appliedFilterBypass = false
             }
+            updateMasterEQNodeBypassState()
 
             let movement = min(1.0, abs(val - 50.0) / 50.0)
             if appliedFilterBandwidth != 0.20 {
@@ -809,7 +1134,8 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
     static func decodeStereoBuffer(
         from url: URL,
-        channelIndex: Int
+        channelIndex: Int,
+        skipNormalization: Bool = false
     ) -> (file: AVAudioFile, buffer: AVAudioPCMBuffer)? {
         let pathLock = fileLock(for: url)
         pathLock.lock()
@@ -842,28 +1168,30 @@ class AudioChannelStrip: ObservableObject, Identifiable {
                 try initialFile.read(into: directBuffer)
                 guard directBuffer.frameLength > 0 else { return nil }
 
-                let peak = measurePeakLinear(in: directBuffer)
-                if peak > minimumAudiblePeakLinear {
-                    let peakDB = 20.0 * log10f(peak)
-                    if abs(peakDB - targetNormalizationDB) > normalizationToleranceDB {
-                        let gain = targetNormalizationLinear / peak
-                        scaleBuffer(directBuffer, by: gain)
-                        let gainDB = 20.0 * log10f(gain)
+                if !skipNormalization {
+                    let peak = measurePeakLinear(in: directBuffer)
+                    if peak > minimumAudiblePeakLinear {
+                        let peakDB = 20.0 * log10f(peak)
+                        if abs(peakDB - targetNormalizationDB) > normalizationToleranceDB {
+                            let gain = targetNormalizationLinear / peak
+                            scaleBuffer(directBuffer, by: gain)
+                            let gainDB = 20.0 * log10f(gain)
 
-                        if isWritablePCMFile(url) {
-                            openedFile = nil
-                            if let updatedFile = writeNormalizedPCMBuffer(
-                                directBuffer,
-                                settings: origSettings,
-                                replacing: url
-                            ) {
-                                print("[AUDIO NORM] CH \(channelIndex + 1) '\(url.lastPathComponent)': \(String(format: "%.2f", peakDB)) dBFS -> -12.00 dBFS (gain \(String(format: "%+.2f", gainDB)) dB)")
-                                return (updatedFile, directBuffer)
+                            if isWritablePCMFile(url) {
+                                openedFile = nil
+                                if let updatedFile = writeNormalizedPCMBuffer(
+                                    directBuffer,
+                                    settings: origSettings,
+                                    replacing: url
+                                ) {
+                                    print("[AUDIO NORM] CH \(channelIndex + 1) '\(url.lastPathComponent)': \(String(format: "%.2f", peakDB)) dBFS -> -12.00 dBFS (gain \(String(format: "%+.2f", gainDB)) dB)")
+                                    return (updatedFile, directBuffer)
+                                }
+                                print("[AUDIO NORM] CH \(channelIndex + 1) '\(url.lastPathComponent)' (RAM): \(String(format: "%.2f", peakDB)) dBFS -> -12.00 dBFS (gain \(String(format: "%+.2f", gainDB)) dB)")
+                                openedFile = try AVAudioFile(forReading: url)
+                            } else {
+                                print("[AUDIO NORM] CH \(channelIndex + 1) '\(url.lastPathComponent)' (RAM): \(String(format: "%.2f", peakDB)) dBFS -> -12.00 dBFS (gain \(String(format: "%+.2f", gainDB)) dB)")
                             }
-                            print("[AUDIO NORM] CH \(channelIndex + 1) '\(url.lastPathComponent)' (RAM): \(String(format: "%.2f", peakDB)) dBFS -> -12.00 dBFS (gain \(String(format: "%+.2f", gainDB)) dB)")
-                            openedFile = try AVAudioFile(forReading: url)
-                        } else {
-                            print("[AUDIO NORM] CH \(channelIndex + 1) '\(url.lastPathComponent)' (RAM): \(String(format: "%.2f", peakDB)) dBFS -> -12.00 dBFS (gain \(String(format: "%+.2f", gainDB)) dB)")
                         }
                     }
                 }
@@ -874,7 +1202,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
             // Per file PCM con sample rate / canali diversi dal target, normalizza su disco prima della conversione (una volta sola).
             let normalizedOnDisk: Bool
-            if isWritablePCMFile(url) {
+            if !skipNormalization && isWritablePCMFile(url) {
                 openedFile = nil
                 normalizedOnDisk = normalizeWritablePCMFileIfNeeded(url: url, channelIndex: channelIndex)
                 openedFile = try AVAudioFile(forReading: url)
@@ -1007,7 +1335,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
             outBuffer.frameLength = writtenFrames
 
             // Per formati compressi o sola lettura (.mp3/.m4a/.flac), normalizza il buffer in memoria se non è già a -12 dB.
-            if !normalizedOnDisk {
+            if !skipNormalization && !normalizedOnDisk {
                 let peak = measurePeakLinear(in: outBuffer)
                 if peak > minimumAudiblePeakLinear {
                     let peakDB = 20.0 * log10f(peak)
@@ -1351,6 +1679,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         trimStartFrame = 0
         trackShiftBeats = 0
         isLooping = false
+        isUsingFrozenAudio = false
         scheduledOffsetFrames = 0
         hasReachedPlaybackEnd = false
         isPreparedAtFrameZero = false
@@ -1363,7 +1692,8 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         buffer: AVAudioPCMBuffer,
         loop: Bool = false,
         autoPlay: Bool = false,
-        initialTrimSeconds: Double = 0.0
+        initialTrimSeconds: Double = 0.0,
+        isFrozen: Bool = false
     ) {
         invalidateScheduleToken()
         player.stop()
@@ -1377,6 +1707,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         hasReachedPlaybackEnd = false
         isPreparedAtFrameZero = false
         self.isLooping = loop
+        self.isUsingFrozenAudio = isFrozen
         self.currentFile = file
         self.stereoBuffer = buffer
         let fp = Self.fileFingerprint(for: file.url)
@@ -1406,7 +1737,9 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         url: URL,
         loop: Bool = false,
         autoPlay: Bool = true,
-        initialTrimSeconds: Double = 0.0
+        initialTrimSeconds: Double = 0.0,
+        skipNormalization: Bool = false,
+        isFrozen: Bool = false
     ) {
         invalidateScheduleToken()
         player.stop()
@@ -1421,7 +1754,8 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
         guard let decoded = Self.decodeStereoBuffer(
             from: url,
-            channelIndex: index
+            channelIndex: index,
+            skipNormalization: skipNormalization
         ) else {
             return
         }
@@ -1431,7 +1765,8 @@ class AudioChannelStrip: ObservableObject, Identifiable {
             buffer: decoded.buffer,
             loop: loop,
             autoPlay: autoPlay,
-            initialTrimSeconds: initialTrimSeconds
+            initialTrimSeconds: initialTrimSeconds,
+            isFrozen: isFrozen
         )
     }
 
@@ -1726,23 +2061,25 @@ class AudioChannelStrip: ObservableObject, Identifiable {
             outputBus: 0
         ).contains { $0.node === eqNode }
 
-        let eqToMute = eng.outputConnectionPoints(
+        let expectedEQTarget: AVAudioNode = (preInsertFXNode != nil) ? preInsertInputAdapter : muteGateMixer
+        let eqToNext = eng.outputConnectionPoints(
             for: eqNode,
             outputBus: 0
-        ).contains { $0.node === muteGateMixer }
+        ).contains { $0.node === expectedEQTarget }
 
         print("""
         [AUDIO DEBUG] CH \(index + 1)
           Engine running: \(eng.isRunning)
           Player attached: \(player.engine === eng)
           EQ attached: \(eqNode.engine === eng)
+          Pre-Insert attached: \(preInsertFXNode?.engine === eng)
           Mute attached: \(muteGateMixer.engine === eng)
-          Insert plugin attached: \(insertFXNode?.engine === eng)
+          Insert Pad attached: \(insertFXNode?.engine === eng)
           Player -> EQ: \(playerToEQ)
-          EQ -> Mute: \(eqToMute)
+          EQ -> Next: \(eqToNext)
         """)
 
-        guard playerToEQ && eqToMute else {
+        guard playerToEQ && eqToNext else {
             print("[AUDIO ERROR] CH \(index + 1): routing iniziale non valido.")
             return
         }

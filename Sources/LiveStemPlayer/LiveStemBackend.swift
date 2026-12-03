@@ -11,6 +11,7 @@ import Darwin
 // MARK: - AU Plugin GUI Window Manager
 
 private enum AuxPluginSlot: Hashable {
+    case channelPreInsert(Int)
     case channelInsert(Int)
     case aux1
     case aux2
@@ -969,6 +970,19 @@ class LiveStemBackend: ObservableObject {
     @Published private(set) var stemPacksDirectoryPath: String = ""
     @Published private(set) var isUsingCustomStemPacksDirectory: Bool = false
     @Published private(set) var stemPacksDirectoryError: String? = nil
+    @Published private(set) var insertCleanupStatusMessage: String? = nil
+    @Published private(set) var insertCleanupIsError: Bool = false
+    @Published private(set) var operatingMode: MixerOperatingMode = .prepare
+    @Published private(set) var isFreezingPack: Bool = false
+    @Published private(set) var freezeStatusMessage: String? = nil
+    @Published private(set) var hasUnfrozenPrepareChanges: Bool = false
+    private var isApplyingPackConfigurationState: Bool = false
+    private var originalStemURLsByChannel: [URL?] = [URL?](repeating: nil, count: 6)
+    private var lastFrozenPreInsertStates: [Data?] = [Data?](repeating: nil, count: 6)
+    private let packFreezeQueue = DispatchQueue(
+        label: "com.livestemplayer.packfreeze",
+        qos: .userInitiated
+    )
     private var bpmTapTimestamps: [UInt64] = []
     private var bpmPersistWorkItem: DispatchWorkItem?
 
@@ -1314,12 +1328,6 @@ class LiveStemBackend: ObservableObject {
     }
 
     private func loadDefaultStartupPlugins() {
-        let insertChannelCount = channels.count
-        let chReqIDs = (0..<insertChannelCount).map { _ in UUID() }
-        for i in 0..<insertChannelCount {
-            channels[i].insertLoadRequestID = chReqIDs[i]
-        }
-
         let masterReqID = UUID()
         let aux1ReqID = UUID()
         let aux2ReqID = UUID()
@@ -1328,7 +1336,6 @@ class LiveStemBackend: ObservableObject {
         aux2PluginLoadRequestID = aux2ReqID
 
         let startupPackGen = packLoadGeneration
-        let defaultInsertConfig = Self.defaultPadConfig
         let masterConfig = Self.defaultMasterConfig
         let aux1Config = Self.defaultAux1Config
         let aux2Config = Self.defaultAux2Config
@@ -1336,23 +1343,9 @@ class LiveStemBackend: ObservableObject {
         let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
         let group = DispatchGroup()
         let lock = NSLock()
-        var insertCandidates = [InstantiatedPluginCandidate?](repeating: nil, count: insertChannelCount)
         var masterCandidate: InstantiatedPluginCandidate?
         var aux1Candidate: InstantiatedPluginCandidate?
         var aux2Candidate: InstantiatedPluginCandidate?
-
-        for i in 0..<insertChannelCount {
-            beginPluginLoadIfNeeded(
-                config: defaultInsertConfig,
-                currentCustomNode: channels[i].insertFXNode,
-                engineSampleRate: engineSampleRate,
-                group: group
-            ) { candidate in
-                lock.lock()
-                insertCandidates[i] = candidate
-                lock.unlock()
-            }
-        }
 
         beginPluginLoadIfNeeded(
             config: masterConfig,
@@ -1391,29 +1384,6 @@ class LiveStemBackend: ObservableObject {
             guard let self = self,
                   self.packLoadGeneration == startupPackGen else {
                 return
-            }
-
-            var resolvedInserts: [(index: Int, unit: AVAudioUnit, name: String, inFmt: AVAudioFormat, outFmt: AVAudioFormat, stateData: Data?)] = []
-
-            for i in 0..<insertChannelCount {
-                let canApply = self.channels[i].insertLoadRequestID == chReqIDs[i] &&
-                    self.channels[i].insertFXNode == nil
-                guard canApply, let candidate = insertCandidates[i] else { continue }
-
-                if let audioUnit = candidate.audioUnit,
-                   let inFmt = candidate.inputFormat,
-                   let outFmt = candidate.outputFormat {
-                    resolvedInserts.append((
-                        index: i,
-                        unit: audioUnit,
-                        name: candidate.pluginName,
-                        inFmt: inFmt,
-                        outFmt: outFmt,
-                        stateData: defaultInsertConfig.fullStateData
-                    ))
-                } else if let err = candidate.errorMessage {
-                    print("[STARTUP FX] CH\(i + 1) INSERT skip: \(err)")
-                }
             }
 
             let masterCanApply =
@@ -1477,16 +1447,12 @@ class LiveStemBackend: ObservableObject {
                 print("[STARTUP FX] AUX2 skip: \(err)")
             }
 
-            guard !resolvedInserts.isEmpty ||
-                    resolvedMaster != nil ||
+            guard resolvedMaster != nil ||
                     resolvedAux1 != nil ||
                     resolvedAux2 != nil else {
                 return
             }
 
-            for item in resolvedInserts {
-                self.pluginWindowManager.closeWindow(for: .channelInsert(item.index))
-            }
             if resolvedMaster != nil {
                 self.pluginWindowManager.closeWindow(for: .master)
             }
@@ -1499,19 +1465,6 @@ class LiveStemBackend: ObservableObject {
 
             let resumePlayback = self.isPlaying
             self.performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
-                for item in resolvedInserts {
-                    let ch = self.channels[item.index]
-                    ch.insertFXNode = item.unit
-                    ch.insertInputFormat = item.inFmt
-                    ch.insertOutputFormat = item.outFmt
-                    ch.insertPluginName = item.name
-                    ch.insertPluginError = nil
-                    self.applyFullState(item.stateData, to: item.unit)
-                    self.applyMetaFlangerCustomDefaults(to: item.unit)
-                    ch.applyInsertBypassState()
-                    print("[STARTUP FX] CH\(item.index + 1) INSERT default caricato: \(item.name)")
-                }
-
                 if let rM = resolvedMaster {
                     self.masterFXNode = rM.0
                     self.masterFXInputFormat = rM.2
@@ -1720,6 +1673,12 @@ class LiveStemBackend: ObservableObject {
             channel.aux2SendNode
         ]
 
+        if let preInsertNode = channel.preInsertFXNode {
+            nodes.append(channel.preInsertInputAdapter)
+            nodes.append(preInsertNode)
+            nodes.append(channel.preInsertOutputAdapter)
+        }
+
         if let insertNode = channel.insertFXNode {
             nodes.append(channel.insertInputAdapter)
             nodes.append(insertNode)
@@ -1739,12 +1698,40 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
-        // EQ -> Mute Gate (per tutti gli 8 canali; CH7/CH8 ricevono il ritorno AUX su eqNode).
-        engine.connect(
-            channel.eqNode,
-            to: channel.muteGateMixer,
-            format: stereoFormat
-        )
+        // EQ -> (Pre-Insert Top ->) Mute Gate (per tutti gli 8 canali; CH7/CH8 ricevono il ritorno AUX su eqNode).
+        if let preNode = channel.preInsertFXNode {
+            let preInFmt = channel.preInsertInputFormat
+                ?? validatedPluginFormat(preNode.inputFormat(forBus: 0))
+            let preOutFmt = channel.preInsertOutputFormat
+                ?? validatedPluginFormat(preNode.outputFormat(forBus: 0))
+
+            engine.connect(
+                channel.eqNode,
+                to: channel.preInsertInputAdapter,
+                format: stereoFormat
+            )
+            engine.connect(
+                channel.preInsertInputAdapter,
+                to: preNode,
+                format: preInFmt
+            )
+            engine.connect(
+                preNode,
+                to: channel.preInsertOutputAdapter,
+                format: preOutFmt
+            )
+            engine.connect(
+                channel.preInsertOutputAdapter,
+                to: channel.muteGateMixer,
+                format: stereoFormat
+            )
+        } else {
+            engine.connect(
+                channel.eqNode,
+                to: channel.muteGateMixer,
+                format: stereoFormat
+            )
+        }
 
         // Routing seriale Insert FX (post-mute, pre-fader e pre-AUX):
         // Mute Gate -> (insertInputAdapter -> insertFXNode -> insertOutputAdapter ->) Fader Mixer
@@ -1939,6 +1926,12 @@ class LiveStemBackend: ObservableObject {
                 channel.aux2SendNode
             ]
 
+            if let preInsertNode = channel.preInsertFXNode {
+                nodes.append(channel.preInsertInputAdapter)
+                nodes.append(preInsertNode)
+                nodes.append(channel.preInsertOutputAdapter)
+            }
+
             if let insertNode = channel.insertFXNode {
                 nodes.append(channel.insertInputAdapter)
                 nodes.append(insertNode)
@@ -1956,6 +1949,15 @@ class LiveStemBackend: ObservableObject {
         for channel in channels {
             engine.disconnectNodeOutput(channel.player)
             engine.disconnectNodeOutput(channel.eqNode)
+            if channel.preInsertInputAdapter.engine === engine {
+                engine.disconnectNodeOutput(channel.preInsertInputAdapter)
+            }
+            if let preInsertNode = channel.preInsertFXNode, preInsertNode.engine === engine {
+                engine.disconnectNodeOutput(preInsertNode)
+            }
+            if channel.preInsertOutputAdapter.engine === engine {
+                engine.disconnectNodeOutput(channel.preInsertOutputAdapter)
+            }
             engine.disconnectNodeOutput(channel.muteGateMixer)
             if channel.insertInputAdapter.engine === engine {
                 engine.disconnectNodeOutput(channel.insertInputAdapter)
@@ -2673,6 +2675,216 @@ class LiveStemBackend: ObservableObject {
         print("[CH\(index + 1) INSERT] Insert rimosso (bypass diretto).")
     }
 
+    func clearAllChannelInserts() {
+        var needsUpdate = false
+        for i in 0..<channels.count {
+            let channel = channels[i]
+            channel.insertLoadRequestID = UUID()
+            pluginWindowManager.closeWindow(for: .channelInsert(i))
+            if channel.insertFXNode != nil ||
+                channel.insertPluginName != nil ||
+                channel.insertPluginError != nil ||
+                channel.isInsertActive {
+                needsUpdate = true
+            }
+        }
+
+        guard needsUpdate else { return }
+
+        let resumePlayback = isPlaying
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            for channel in channels {
+                detachAndClearNode(channel.insertFXNode)
+                channel.insertFXNode = nil
+                channel.insertInputFormat = nil
+                channel.insertOutputFormat = nil
+                channel.insertPluginName = nil
+                channel.insertPluginError = nil
+                channel.isInsertActive = false
+            }
+        }
+
+        print("[INSERT PAD] Rimossi tutti i plugin dagli Insert dei canali.")
+    }
+
+    func setAllInsertPadBuiltIn(type: AuxEffectType) {
+        let totalChannels = channels.count
+        guard totalChannels > 0 else { return }
+
+        var builtInNodes: [(node: AVAudioUnitEffect, inFmt: AVAudioFormat, outFmt: AVAudioFormat)] = []
+        builtInNodes.reserveCapacity(totalChannels)
+
+        for i in 0..<totalChannels {
+            channels[i].insertLoadRequestID = UUID()
+            channels[i].insertPluginError = nil
+            pluginWindowManager.closeWindow(for: .channelInsert(i))
+
+            let node = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
+            let inFmt = validatedPluginFormat(node.inputFormat(forBus: 0))
+            let outFmt = validatedPluginFormat(node.outputFormat(forBus: 0))
+            builtInNodes.append((node, inFmt, outFmt))
+        }
+
+        let resumePlayback = isPlaying
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            for i in 0..<totalChannels {
+                let channel = channels[i]
+                let item = builtInNodes[i]
+                detachAndClearNode(channel.insertFXNode)
+                channel.insertFXNode = item.node
+                channel.insertInputFormat = item.inFmt
+                channel.insertOutputFormat = item.outFmt
+                channel.insertPluginName = type.defaultDisplayName
+                channel.insertPluginError = nil
+                channel.applyInsertBypassState()
+            }
+        }
+
+        let configs: [FXSlotConfiguration?] = (0..<totalChannels).map { i in
+            captureOptionalFXSlotConfiguration(
+                node: channels[i].insertFXNode,
+                pluginName: channels[i].insertPluginName,
+                fallbackBuiltInType: type
+            )
+        }
+        persistSetAllInsertPadFXMetadata(configs: configs, pluginLabel: type.defaultDisplayName)
+        print("[INSERT PAD] Set All Insert Pad FX (built-in): \(type.defaultDisplayName)")
+    }
+
+    func setAllInsertPadPlugin(_ component: AVAudioUnitComponent) {
+        let totalChannels = channels.count
+        guard totalChannels > 0 else { return }
+
+        let reqIDs = (0..<totalChannels).map { _ in UUID() }
+        for i in 0..<totalChannels {
+            channels[i].insertLoadRequestID = reqIDs[i]
+            channels[i].insertPluginError = nil
+        }
+
+        insertCleanupIsError = false
+        insertCleanupStatusMessage = "Caricamento '\(component.name)' su tutti i canali..."
+
+        let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var results = [InstantiatedPluginCandidate?](repeating: nil, count: totalChannels)
+
+        for i in 0..<totalChannels {
+            group.enter()
+            AVAudioUnit.instantiate(
+                with: component.audioComponentDescription,
+                options: []
+            ) { [weak self] audioUnit, error in
+                var candidate: InstantiatedPluginCandidate
+                if let error = error {
+                    candidate = InstantiatedPluginCandidate(
+                        audioUnit: nil,
+                        pluginName: component.name,
+                        inputFormat: nil,
+                        outputFormat: nil,
+                        errorMessage: error.localizedDescription
+                    )
+                } else if let audioUnit = audioUnit, let self = self {
+                    switch self.negotiatePluginFormats(for: audioUnit, engineSampleRate: engineSampleRate) {
+                    case .valid(let inFmt, let outFmt):
+                        candidate = InstantiatedPluginCandidate(
+                            audioUnit: audioUnit,
+                            pluginName: component.name,
+                            inputFormat: inFmt,
+                            outputFormat: outFmt,
+                            errorMessage: nil
+                        )
+                    case .invalid(let reason):
+                        candidate = InstantiatedPluginCandidate(
+                            audioUnit: nil,
+                            pluginName: component.name,
+                            inputFormat: nil,
+                            outputFormat: nil,
+                            errorMessage: reason
+                        )
+                    }
+                } else {
+                    candidate = InstantiatedPluginCandidate(
+                        audioUnit: nil,
+                        pluginName: component.name,
+                        inputFormat: nil,
+                        outputFormat: nil,
+                        errorMessage: "Impossibile istanziare '\(component.name)'."
+                    )
+                }
+
+                lock.lock()
+                results[i] = candidate
+                lock.unlock()
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self = self else { return }
+
+            for i in 0..<totalChannels {
+                guard self.channels[i].insertLoadRequestID == reqIDs[i] else {
+                    return
+                }
+            }
+
+            if let firstFailure = results.compactMap({ $0?.errorMessage }).first {
+                self.insertCleanupIsError = true
+                self.insertCleanupStatusMessage = "Errore Set All Insert Pad FX ('\(component.name)'): \(firstFailure)"
+                print("[INSERT PAD ERROR] Set All fallito per '\(component.name)': \(firstFailure)")
+                return
+            }
+
+            var resolved: [(unit: AVAudioUnit, inFmt: AVAudioFormat, outFmt: AVAudioFormat)] = []
+            resolved.reserveCapacity(totalChannels)
+            for i in 0..<totalChannels {
+                guard let candidate = results[i],
+                      let unit = candidate.audioUnit,
+                      let inFmt = candidate.inputFormat,
+                      let outFmt = candidate.outputFormat else {
+                    self.insertCleanupIsError = true
+                    self.insertCleanupStatusMessage = "Errore Set All Insert Pad FX: istanza mancante su CH \(i + 1)."
+                    return
+                }
+                resolved.append((unit, inFmt, outFmt))
+            }
+
+            for i in 0..<totalChannels {
+                self.pluginWindowManager.closeWindow(for: .channelInsert(i))
+            }
+
+            let resumePlayback = self.isPlaying
+            self.performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+                for i in 0..<totalChannels {
+                    let channel = self.channels[i]
+                    let item = resolved[i]
+                    self.detachAndClearNode(channel.insertFXNode)
+                    channel.insertFXNode = item.unit
+                    channel.insertInputFormat = item.inFmt
+                    channel.insertOutputFormat = item.outFmt
+                    channel.insertPluginName = component.name
+                    channel.insertPluginError = nil
+                    if let defaultDesc = Self.defaultPadConfig.componentDescription,
+                       self.descriptorMatches(item.unit, defaultDesc) {
+                        self.applyFullState(Self.defaultPadConfig.fullStateData, to: item.unit)
+                        self.applyMetaFlangerCustomDefaults(to: item.unit)
+                    }
+                    channel.applyInsertBypassState()
+                }
+            }
+
+            let configs: [FXSlotConfiguration?] = (0..<totalChannels).map { i in
+                self.captureOptionalFXSlotConfiguration(
+                    node: self.channels[i].insertFXNode,
+                    pluginName: self.channels[i].insertPluginName
+                )
+            }
+            self.persistSetAllInsertPadFXMetadata(configs: configs, pluginLabel: component.name)
+            print("[INSERT PAD] Set All Insert Pad FX: '\(component.name)' su \(totalChannels) canali.")
+        }
+    }
+
     func openChannelInsertGUI(at index: Int, forceGeneric: Bool = false) {
         guard index >= 0 && index < channels.count else { return }
         let channel = channels[index]
@@ -2688,6 +2900,165 @@ class LiveStemBackend: ObservableObject {
             guard let channel = channel else { return false }
             return channel.insertFXNode === activeUnit
         }
+    }
+
+    // MARK: - Per-Channel Top Pre-Insert FX (Pre-Freeze Dynamics / Compressor, CH1..CH6)
+
+    func setChannelPreInsertPlugin(at index: Int, component: AVAudioUnitComponent) {
+        guard operatingMode == .prepare else { return }
+        guard index >= 0 && index < min(6, channels.count) else { return }
+        let channel = channels[index]
+        let requestID = UUID()
+        channel.preInsertLoadRequestID = requestID
+        channel.preInsertPluginError = nil
+        let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+
+        print("[CH\(index + 1) PRE-INSERT] Caricamento plugin: \(component.name)")
+
+        AVAudioUnit.instantiate(
+            with: component.audioComponentDescription,
+            options: []
+        ) { [weak self, weak channel] audioUnit, error in
+            let validation = audioUnit.flatMap {
+                self?.negotiatePluginFormats(for: $0, engineSampleRate: engineSampleRate)
+            }
+
+            DispatchQueue.main.async {
+                guard let self = self,
+                      let channel = channel,
+                      channel.preInsertLoadRequestID == requestID,
+                      self.operatingMode == .prepare else {
+                    return
+                }
+
+                if let error = error {
+                    channel.preInsertPluginError = error.localizedDescription
+                    print("[CH\(index + 1) PRE-INSERT ERROR] \(error.localizedDescription)")
+                    return
+                }
+
+                guard let audioUnit = audioUnit,
+                      let validation = validation else {
+                    channel.preInsertPluginError = "Impossibile istanziare il plugin."
+                    return
+                }
+
+                switch validation {
+                case .valid(let inFmt, let outFmt):
+                    self.installChannelPreInsertPlugin(
+                        at: index,
+                        plugin: audioUnit,
+                        name: component.name,
+                        inputFormat: inFmt,
+                        outputFormat: outFmt
+                    )
+
+                case .invalid(let reason):
+                    channel.preInsertPluginError = reason
+                    print("[CH\(index + 1) PRE-INSERT UNSUPPORTED] \(component.name): \(reason)")
+                }
+            }
+        }
+    }
+
+    func setChannelPreInsertBuiltIn(at index: Int, type: AuxEffectType) {
+        guard operatingMode == .prepare else { return }
+        guard index >= 0 && index < min(6, channels.count) else { return }
+        let channel = channels[index]
+        channel.preInsertLoadRequestID = UUID()
+
+        let builtInNode = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
+        let inFmt = validatedPluginFormat(builtInNode.inputFormat(forBus: 0))
+        let outFmt = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
+
+        installChannelPreInsertPlugin(
+            at: index,
+            plugin: builtInNode,
+            name: type.defaultDisplayName,
+            inputFormat: inFmt,
+            outputFormat: outFmt
+        )
+    }
+
+    private func installChannelPreInsertPlugin(
+        at index: Int,
+        plugin: AVAudioUnit,
+        name: String,
+        inputFormat: AVAudioFormat,
+        outputFormat: AVAudioFormat
+    ) {
+        guard index >= 0 && index < min(6, channels.count) else { return }
+        let channel = channels[index]
+        pluginWindowManager.closeWindow(for: .channelPreInsert(index))
+        let resumePlayback = isPlaying
+
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            detachAndClearNode(channel.preInsertFXNode)
+            channel.preInsertFXNode = plugin
+            channel.preInsertInputFormat = inputFormat
+            channel.preInsertOutputFormat = outputFormat
+            channel.preInsertPluginName = name
+            channel.preInsertPluginError = nil
+            channel.isPreInsertActive = true
+            channel.applyPreInsertBypassState()
+        }
+
+        hasUnfrozenPrepareChanges = true
+        print("[CH\(index + 1) PRE-INSERT] Plugin installato: \(name)")
+    }
+
+    func clearChannelPreInsert(at index: Int) {
+        guard operatingMode == .prepare else { return }
+        guard index >= 0 && index < min(6, channels.count) else { return }
+        let channel = channels[index]
+        channel.preInsertLoadRequestID = UUID()
+        pluginWindowManager.closeWindow(for: .channelPreInsert(index))
+
+        guard channel.preInsertFXNode != nil || channel.preInsertPluginName != nil || channel.preInsertPluginError != nil else {
+            return
+        }
+
+        let resumePlayback = isPlaying
+        performAudioGraphUpdate(resumeIfPlaying: resumePlayback) {
+            detachAndClearNode(channel.preInsertFXNode)
+            channel.preInsertFXNode = nil
+            channel.preInsertInputFormat = nil
+            channel.preInsertOutputFormat = nil
+            channel.preInsertPluginName = nil
+            channel.preInsertPluginError = nil
+        }
+
+        hasUnfrozenPrepareChanges = true
+        print("[CH\(index + 1) PRE-INSERT] Pre-Insert rimosso (bypass diretto).")
+    }
+
+    func openChannelPreInsertGUI(at index: Int, forceGeneric: Bool = false) {
+        guard operatingMode == .prepare else { return }
+        guard index >= 0 && index < min(6, channels.count) else { return }
+        let channel = channels[index]
+        guard let activeUnit = channel.preInsertFXNode else { return }
+        let title = "CH \(index + 1) PRE-INSERT — \(channel.preInsertPluginName ?? "Plugin")"
+
+        pluginWindowManager.openGUI(
+            for: activeUnit,
+            slot: .channelPreInsert(index),
+            title: title,
+            forceGeneric: forceGeneric
+        ) { [weak channel] in
+            guard let channel = channel else { return false }
+            return channel.preInsertFXNode === activeUnit
+        }
+    }
+
+    func toggleChannelPreInsertActive(at index: Int) {
+        guard operatingMode == .prepare else { return }
+        guard index >= 0 && index < min(6, channels.count) else { return }
+        channels[index].isPreInsertActive.toggle()
+    }
+
+    func toggleChannelEQEnabled(at index: Int) {
+        guard index >= 0 && index < channels.count else { return }
+        channels[index].isEQEnabled.toggle()
     }
 
     // MARK: - MASTER FX (Post-MainMixer Output)
@@ -3039,6 +3410,12 @@ class LiveStemBackend: ObservableObject {
             channel.aux2SendNode
         ]
 
+        if let preNode = channel.preInsertFXNode {
+            nodes.append(channel.preInsertInputAdapter)
+            nodes.append(preNode)
+            nodes.append(channel.preInsertOutputAdapter)
+        }
+
         if let insertNode = channel.insertFXNode {
             nodes.append(channel.insertInputAdapter)
             nodes.append(insertNode)
@@ -3054,10 +3431,7 @@ class LiveStemBackend: ObservableObject {
                 for: channel.player,
                 outputBus: 0
             )
-
-            guard playerOutputs.contains(where: {
-                $0.node === channel.eqNode
-            }) else {
+            guard playerOutputs.contains(where: { $0.node === channel.eqNode }) else {
                 return false
             }
         }
@@ -3067,10 +3441,21 @@ class LiveStemBackend: ObservableObject {
             outputBus: 0
         )
 
-        guard eqOutputs.contains(where: {
-            $0.node === channel.muteGateMixer
-        }) else {
-            return false
+        if let preNode = channel.preInsertFXNode {
+            // EQ -> preIn -> plugin -> preOut -> muteGate
+            guard eqOutputs.contains(where: { $0.node === channel.preInsertInputAdapter }),
+                engine.outputConnectionPoints(for: channel.preInsertInputAdapter, outputBus: 0)
+                    .contains(where: { $0.node === preNode }),
+                engine.outputConnectionPoints(for: preNode, outputBus: 0)
+                    .contains(where: { $0.node === channel.preInsertOutputAdapter }),
+                engine.outputConnectionPoints(for: channel.preInsertOutputAdapter, outputBus: 0)
+                    .contains(where: { $0.node === channel.muteGateMixer }) else {
+                return false
+            }
+        } else {
+            guard eqOutputs.contains(where: { $0.node === channel.muteGateMixer }) else {
+                return false
+            }
         }
 
         let muteOutputs = engine.outputConnectionPoints(
@@ -3434,6 +3819,7 @@ class LiveStemBackend: ObservableObject {
 
         availablePacks = orderedFolders.map { folder in
             let metaURL = folder.appendingPathComponent("metadata.json")
+            let hasFrozen = Self.packHasFrozenAudio(folderURL: folder)
 
             if let data = try? Data(contentsOf: metaURL),
                let decoded = try? JSONDecoder().decode(
@@ -3442,7 +3828,8 @@ class LiveStemBackend: ObservableObject {
                ) {
                 return StemPackItem(
                     folderURL: folder,
-                    metadata: decoded
+                    metadata: decoded,
+                    hasFrozenAudio: hasFrozen
                 )
             }
 
@@ -3454,7 +3841,8 @@ class LiveStemBackend: ObservableObject {
 
             return StemPackItem(
                 folderURL: folder,
-                metadata: fallbackMeta
+                metadata: fallbackMeta,
+                hasFrozenAudio: hasFrozen
             )
         }
 
@@ -3466,6 +3854,136 @@ class LiveStemBackend: ObservableObject {
         }
 
         print("[STEMPACKS] Trovati \(availablePacks.count) pack in \(rootURL.path)")
+    }
+
+    @discardableResult
+    private func writeInsertPadConfigurationAcrossPacks(
+        in rootURL: URL,
+        configs: [FXSlotConfiguration?],
+        resetInsertActiveToFalse: Bool,
+        createIfMissing: Bool
+    ) -> Int {
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+
+        var modifiedCount = 0
+
+        for folder in entries {
+            let isDir = (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            guard isDir else { continue }
+
+            let metaURL = folder.appendingPathComponent("metadata.json")
+            var metadata: StemPackMetadata
+
+            if fm.fileExists(atPath: metaURL.path) {
+                guard let data = try? Data(contentsOf: metaURL),
+                      let decoded = try? decoder.decode(StemPackMetadata.self, from: data) else {
+                    continue
+                }
+                metadata = decoded
+            } else if createIfMissing {
+                metadata = StemPackMetadata(
+                    packName: folder.lastPathComponent,
+                    bpm: 120.0,
+                    isBPMVerified: nil,
+                    channelSettings: []
+                )
+            } else {
+                continue
+            }
+
+            if resetInsertActiveToFalse {
+                let hadLegacyPad = metadata.padFX != nil
+                let hadChannelInserts = metadata.channelInsertFX?.contains(where: { $0 != nil }) ?? false
+                let hadActiveInsertFlag = metadata.channelSettings.contains(where: { $0.isInsertActive == true })
+                let needsExplicitEmptySchema = metadata.channelInsertFX == nil
+                guard hadLegacyPad || hadChannelInserts || hadActiveInsertFlag || needsExplicitEmptySchema else {
+                    continue
+                }
+            }
+
+            metadata.padFX = nil
+            metadata.channelInsertFX = configs
+            if resetInsertActiveToFalse {
+                for i in 0..<metadata.channelSettings.count {
+                    if metadata.channelSettings[i].isInsertActive == true {
+                        metadata.channelSettings[i].isInsertActive = false
+                    }
+                }
+            }
+
+            do {
+                let updatedData = try encoder.encode(metadata)
+                try updatedData.write(to: metaURL, options: .atomic)
+                modifiedCount += 1
+            } catch {
+                print("[STEMPACKS INSERT PAD WARN] Errore scrittura \(metaURL.path): \(error.localizedDescription)")
+            }
+        }
+
+        if modifiedCount > 0 {
+            print("[STEMPACKS INSERT PAD] Aggiornati \(modifiedCount) metadata.json in \(rootURL.path)")
+        }
+
+        return modifiedCount
+    }
+
+    private func persistSetAllInsertPadFXMetadata(
+        configs: [FXSlotConfiguration?],
+        pluginLabel: String
+    ) {
+        var modifiedCount = 0
+        if let rootURL = resolveStemPacksDirectory() {
+            modifiedCount = writeInsertPadConfigurationAcrossPacks(
+                in: rootURL,
+                configs: configs,
+                resetInsertActiveToFalse: false,
+                createIfMissing: true
+            )
+            scanStemPacks()
+        }
+
+        insertCleanupIsError = false
+        if modifiedCount > 0 {
+            insertCleanupStatusMessage = "Set All Insert Pad FX: '\(pluginLabel)' applicato su tutti i canali e salvato in \(modifiedCount) pack."
+        } else {
+            insertCleanupStatusMessage = "Set All Insert Pad FX: '\(pluginLabel)' applicato su tutti i canali."
+        }
+        packSaveIsError = false
+        packSaveMessage = insertCleanupStatusMessage
+    }
+
+    func resetAllInsertPadFX() {
+        clearAllChannelInserts()
+
+        let emptyInserts = [FXSlotConfiguration?](repeating: nil, count: max(8, channels.count))
+        var modifiedCount = 0
+        if let rootURL = resolveStemPacksDirectory() {
+            modifiedCount = writeInsertPadConfigurationAcrossPacks(
+                in: rootURL,
+                configs: emptyInserts,
+                resetInsertActiveToFalse: true,
+                createIfMissing: false
+            )
+            scanStemPacks()
+        }
+
+        insertCleanupIsError = false
+        if modifiedCount > 0 {
+            insertCleanupStatusMessage = "Reset All Insert Pad FX completato (ripuliti \(modifiedCount) pack)."
+        } else {
+            insertCleanupStatusMessage = "Reset All Insert Pad FX completato su tutti i canali."
+        }
+        packSaveIsError = false
+        packSaveMessage = insertCleanupStatusMessage
     }
 
     private func persistSetlistOrder() {
@@ -3515,27 +4033,545 @@ class LiveStemBackend: ObservableObject {
         movePack(from: index, to: index + 1)
     }
 
+    // MARK: - Prepare / Live-Set Mode & Offline Pre-Insert Freeze
+
+    private static func frozenFolderURL(for packFolderURL: URL) -> URL {
+        return packFolderURL.appendingPathComponent("_frozen", isDirectory: true)
+    }
+
+    private static func frozenFileURL(forOriginalURL origURL: URL, packFolderURL: URL) -> URL {
+        return frozenFolderURL(for: packFolderURL)
+            .appendingPathComponent(origURL.deletingPathExtension().lastPathComponent + ".wav")
+    }
+
+    private static func manifestFileURL(for packFolderURL: URL) -> URL {
+        return frozenFolderURL(for: packFolderURL).appendingPathComponent("freeze_manifest.json")
+    }
+
+    private static func packHasFrozenAudio(folderURL: URL) -> Bool {
+        let frozenDir = frozenFolderURL(for: folderURL)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: frozenDir.path, isDirectory: &isDir),
+              isDir.boolValue,
+              let files = try? FileManager.default.contentsOfDirectory(
+                  at: frozenDir,
+                  includingPropertiesForKeys: nil,
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return false
+        }
+        return files.contains { $0.pathExtension.lowercased() == "wav" }
+    }
+
+    private static func loadFrozenManifest(for packFolderURL: URL) -> FrozenPackManifest? {
+        let url = manifestFileURL(for: packFolderURL)
+        guard let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(FrozenPackManifest.self, from: data)
+    }
+
+    private static func writeFrozenManifest(_ manifest: FrozenPackManifest, to packFolderURL: URL) -> String? {
+        let frozenDir = frozenFolderURL(for: packFolderURL)
+        let manifestURL = manifestFileURL(for: packFolderURL)
+        do {
+            try FileManager.default.createDirectory(at: frozenDir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(manifest)
+            try data.write(to: manifestURL, options: .atomic)
+            return nil
+        } catch {
+            return "Errore scrittura freeze_manifest.json: \(error.localizedDescription)"
+        }
+    }
+
+    private static func cleanupEmptyFrozenFolderIfNeeded(for packFolderURL: URL) {
+        let frozenDir = frozenFolderURL(for: packFolderURL)
+        guard let remaining = try? FileManager.default.contentsOfDirectory(
+            at: frozenDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ),
+        remaining.isEmpty else {
+            return
+        }
+        try? FileManager.default.removeItem(at: frozenDir)
+    }
+
+    private static func sourceFileFingerprint(for url: URL) -> (size: UInt64, mtime: TimeInterval) {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = values?.fileSize.map { UInt64(max(0, $0)) } ?? 0
+        let mtime = values?.contentModificationDate?.timeIntervalSince1970 ?? 0.0
+        if size > 0 || mtime > 0.0 {
+            return (size, mtime)
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) {
+            let attrSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            let attrDate = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0.0
+            return (attrSize, attrDate)
+        }
+        return (0, 0.0)
+    }
+
+    private static func fxSlotConfigurationsMatch(_ a: FXSlotConfiguration?, _ b: FXSlotConfiguration?) -> Bool {
+        switch (a, b) {
+        case (nil, nil):
+            return true
+        case (nil, _), (_, nil):
+            return false
+        case (let lhs?, let rhs?):
+            if lhs.builtInEffectRawValue != rhs.builtInEffectRawValue { return false }
+            if lhs.pluginName != rhs.pluginName { return false }
+            if lhs.componentDescription != rhs.componentDescription { return false }
+            if lhs.builtInParameters != rhs.builtInParameters { return false }
+
+            switch (lhs.fullStateData, rhs.fullStateData) {
+            case (nil, nil):
+                return true
+            case (nil, _), (_, nil):
+                return false
+            case (let dataA?, let dataB?):
+                if dataA == dataB { return true }
+                guard let plistA = try? PropertyListSerialization.propertyList(from: dataA, options: [], format: nil) as? NSDictionary,
+                      let plistB = try? PropertyListSerialization.propertyList(from: dataB, options: [], format: nil) as? NSDictionary else {
+                    return false
+                }
+                return plistA.isEqual(plistB)
+            }
+        }
+    }
+
+    private static func roundFreezeFloat(_ value: Double) -> Float {
+        return Float((value * 100.0).rounded() / 100.0)
+    }
+
+    private static func makeFrozenEQSignature(from channel: AudioChannelStrip) -> FrozenEQSignature? {
+        guard channel.isEQEnabled else { return nil }
+        let lfActive = abs(channel.lfGainDB) >= 0.01
+        let lmfActive = abs(channel.lmfGainDB) >= 0.01
+        let hmfActive = abs(channel.hmfGainDB) >= 0.01
+        let hfActive = abs(channel.hfGainDB) >= 0.01
+        guard lfActive || lmfActive || hmfActive || hfActive else {
+            return nil
+        }
+
+        return FrozenEQSignature(
+            isEQEnabled: true,
+            lfGainDB: lfActive ? roundFreezeFloat(max(-15.0, min(15.0, channel.lfGainDB))) : 0.0,
+            lfFreqHz: lfActive ? roundFreezeFloat(max(30.0, min(450.0, channel.lfFreqHz))) : 100.0,
+            lfBell: lfActive ? channel.isLFBell : false,
+            lmfGainDB: lmfActive ? roundFreezeFloat(max(-15.0, min(15.0, channel.lmfGainDB))) : 0.0,
+            lmfFreqHz: lmfActive ? roundFreezeFloat(max(200.0, min(2500.0, channel.lmfFreqHz))) : 1000.0,
+            lmfQ: lmfActive ? roundFreezeFloat(max(0.5, min(3.0, channel.lmfQ))) : 1.5,
+            hmfGainDB: hmfActive ? roundFreezeFloat(max(-15.0, min(15.0, channel.hmfGainDB))) : 0.0,
+            hmfFreqHz: hmfActive ? roundFreezeFloat(max(600.0, min(7000.0, channel.hmfFreqHz))) : 3000.0,
+            hmfQ: hmfActive ? roundFreezeFloat(max(0.5, min(3.0, channel.hmfQ))) : 1.5,
+            hfGainDB: hfActive ? roundFreezeFloat(max(-15.0, min(15.0, channel.hfGainDB))) : 0.0,
+            hfFreqHz: hfActive ? roundFreezeFloat(max(1500.0, min(16000.0, channel.hfFreqHz))) : 8000.0,
+            hfBell: hfActive ? channel.isHFBell : false
+        )
+    }
+
+    private static func makeFrozenEQSignature(from settings: ChannelEQSettings) -> FrozenEQSignature? {
+        guard settings.isEQEnabled ?? true else { return nil }
+
+        let lfGain = Double(max(-15.0, min(15.0, settings.lowGainDB)))
+        let lfFreq = Double(max(30.0, min(450.0, settings.lowFreqHz ?? 100.0)))
+        let lfBell = settings.lfBell ?? false
+
+        let lmfGain: Double
+        let lmfFreq: Double
+        let lmfQVal: Double
+        if let savedLMFGain = settings.lmfGainDB {
+            lmfGain = max(-15.0, min(15.0, Double(savedLMFGain)))
+            lmfFreq = Double(max(200.0, min(2500.0, settings.lmfFreqHz ?? 1000.0)))
+            lmfQVal = Double(max(0.5, min(3.0, settings.lmfQ ?? 1.5)))
+        } else if abs(settings.midGainDB) >= 0.01 && Double(settings.midFreqHz ?? 1000.0) <= 1800.0 {
+            lmfGain = max(-15.0, min(15.0, Double(settings.midGainDB)))
+            lmfFreq = Double(max(200.0, min(2500.0, settings.midFreqHz ?? 1000.0)))
+            lmfQVal = max(0.5, min(3.0, AudioChannelStrip.qFactor(fromBandwidth: Double(settings.midBandwidth ?? 1.0))))
+        } else {
+            lmfGain = 0.0
+            lmfFreq = 1000.0
+            lmfQVal = 1.5
+        }
+
+        let hmfGain: Double
+        let hmfFreq: Double
+        let hmfQVal: Double
+        if let savedHMFGain = settings.hmfGainDB {
+            hmfGain = max(-15.0, min(15.0, Double(savedHMFGain)))
+            hmfFreq = Double(max(600.0, min(7000.0, settings.hmfFreqHz ?? 3000.0)))
+            hmfQVal = Double(max(0.5, min(3.0, settings.hmfQ ?? 1.5)))
+        } else if abs(settings.midGainDB) >= 0.01 && Double(settings.midFreqHz ?? 1000.0) > 1800.0 {
+            hmfGain = max(-15.0, min(15.0, Double(settings.midGainDB)))
+            hmfFreq = Double(max(600.0, min(7000.0, settings.midFreqHz ?? 3000.0)))
+            hmfQVal = max(0.5, min(3.0, AudioChannelStrip.qFactor(fromBandwidth: Double(settings.midBandwidth ?? 1.0))))
+        } else {
+            hmfGain = 0.0
+            hmfFreq = 3000.0
+            hmfQVal = 1.5
+        }
+
+        let hfGain = Double(max(-15.0, min(15.0, settings.highGainDB)))
+        let hfFreq = Double(max(1500.0, min(16000.0, settings.highFreqHz ?? 8000.0)))
+        let hfBell = settings.hfBell ?? false
+
+        let lfActive = abs(lfGain) >= 0.01
+        let lmfActive = abs(lmfGain) >= 0.01
+        let hmfActive = abs(hmfGain) >= 0.01
+        let hfActive = abs(hfGain) >= 0.01
+        guard lfActive || lmfActive || hmfActive || hfActive else {
+            return nil
+        }
+
+        return FrozenEQSignature(
+            isEQEnabled: true,
+            lfGainDB: lfActive ? roundFreezeFloat(lfGain) : 0.0,
+            lfFreqHz: lfActive ? roundFreezeFloat(lfFreq) : 100.0,
+            lfBell: lfActive ? lfBell : false,
+            lmfGainDB: lmfActive ? roundFreezeFloat(lmfGain) : 0.0,
+            lmfFreqHz: lmfActive ? roundFreezeFloat(lmfFreq) : 1000.0,
+            lmfQ: lmfActive ? roundFreezeFloat(lmfQVal) : 1.5,
+            hmfGainDB: hmfActive ? roundFreezeFloat(hmfGain) : 0.0,
+            hmfFreqHz: hmfActive ? roundFreezeFloat(hmfFreq) : 3000.0,
+            hmfQ: hmfActive ? roundFreezeFloat(hmfQVal) : 1.5,
+            hfGainDB: hfActive ? roundFreezeFloat(hfGain) : 0.0,
+            hfFreqHz: hfActive ? roundFreezeFloat(hfFreq) : 8000.0,
+            hfBell: hfActive ? hfBell : false
+        )
+    }
+
+    private static func frozenEQSignaturesMatch(_ a: FrozenEQSignature?, _ b: FrozenEQSignature?) -> Bool {
+        switch (a, b) {
+        case (nil, nil):
+            return true
+        case (nil, _), (_, nil):
+            return false
+        case (let lhs?, let rhs?):
+            return lhs.isEQEnabled == rhs.isEQEnabled &&
+                abs(lhs.lfGainDB - rhs.lfGainDB) < 0.01 &&
+                abs(lhs.lfFreqHz - rhs.lfFreqHz) < 0.5 &&
+                lhs.lfBell == rhs.lfBell &&
+                abs(lhs.lmfGainDB - rhs.lmfGainDB) < 0.01 &&
+                abs(lhs.lmfFreqHz - rhs.lmfFreqHz) < 0.5 &&
+                abs(lhs.lmfQ - rhs.lmfQ) < 0.01 &&
+                abs(lhs.hmfGainDB - rhs.hmfGainDB) < 0.01 &&
+                abs(lhs.hmfFreqHz - rhs.hmfFreqHz) < 0.5 &&
+                abs(lhs.hmfQ - rhs.hmfQ) < 0.01 &&
+                abs(lhs.hfGainDB - rhs.hfGainDB) < 0.01 &&
+                abs(lhs.hfFreqHz - rhs.hfFreqHz) < 0.5 &&
+                lhs.hfBell == rhs.hfBell
+        }
+    }
+
+    private static func frozenSignaturesMatch(_ a: FrozenChannelSignature, _ b: FrozenChannelSignature) -> Bool {
+        guard a.channelIndex == b.channelIndex,
+              a.stemFileName == b.stemFileName,
+              a.sourceFileSize == b.sourceFileSize,
+              abs(a.sourceModificationTimestamp - b.sourceModificationTimestamp) < 0.001,
+              a.isPreInsertActive == b.isPreInsertActive else {
+            return false
+        }
+        return fxSlotConfigurationsMatch(a.preInsertConfig, b.preInsertConfig) &&
+            frozenEQSignaturesMatch(a.eqSnapshot, b.eqSnapshot)
+    }
+
+    private struct FreezePlan {
+        let renderTasks: [ChannelFreezeTask]
+        let targetSignatures: [FrozenChannelSignature]
+        let desiredFrozenFileNames: Set<String>
+        let staleFrozenURLs: [URL]
+        let manifestChanged: Bool
+    }
+
+    private func computeFreezePlan(
+        folderURL: URL,
+        preInsertConfigs: [FXSlotConfiguration?]
+    ) -> FreezePlan {
+        let fm = FileManager.default
+        let stemCount = min(6, channels.count)
+        let existingManifest = Self.loadFrozenManifest(for: folderURL)
+        let existingByChannel: [Int: FrozenChannelSignature] = Dictionary(
+            uniqueKeysWithValues: (existingManifest?.channels ?? []).map { ($0.channelIndex, $0) }
+        )
+
+        var renderTasks: [ChannelFreezeTask] = []
+        var targetSignatures: [FrozenChannelSignature] = []
+        var desiredFrozenFileNames = Set<String>()
+
+        for i in 0..<stemCount {
+            let ch = channels[i]
+            let rawPreConfig = i < preInsertConfigs.count ? preInsertConfigs[i] : nil
+            let activePreConfig = ch.isPreInsertActive ? rawPreConfig : nil
+            let activeEQSnapshot = Self.makeFrozenEQSignature(from: ch)
+
+            guard activePreConfig != nil || activeEQSnapshot != nil else {
+                continue
+            }
+
+            guard let origURL = originalStemURLsByChannel[i] ?? ch.currentFile?.url,
+                  let sourceBuffer = ch.loadedPCMBuffer,
+                  sourceBuffer.frameLength > 0 else {
+                continue
+            }
+
+            let frozenURL = Self.frozenFileURL(forOriginalURL: origURL, packFolderURL: folderURL)
+            desiredFrozenFileNames.insert(frozenURL.lastPathComponent)
+
+            let (fileSize, modTime) = Self.sourceFileFingerprint(for: origURL)
+            let signature = FrozenChannelSignature(
+                channelIndex: i,
+                stemFileName: origURL.lastPathComponent,
+                sourceFileSize: fileSize,
+                sourceModificationTimestamp: modTime,
+                isPreInsertActive: activePreConfig != nil,
+                preInsertConfig: activePreConfig,
+                eqSnapshot: activeEQSnapshot
+            )
+            targetSignatures.append(signature)
+
+            let frozenExists = fm.fileExists(atPath: frozenURL.path)
+            if frozenExists,
+               let previousSignature = existingByChannel[i],
+               Self.frozenSignaturesMatch(previousSignature, signature) {
+                continue
+            }
+
+            renderTasks.append(ChannelFreezeTask(
+                channelIndex: i,
+                originalURL: origURL,
+                sourceBuffer: sourceBuffer,
+                eqSnapshot: activeEQSnapshot,
+                preInsertConfig: activePreConfig
+            ))
+        }
+
+        let frozenDir = Self.frozenFolderURL(for: folderURL)
+        var staleFrozenURLs: [URL] = []
+        if let existingFiles = try? fm.contentsOfDirectory(
+            at: frozenDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in existingFiles where url.pathExtension.lowercased() == "wav" {
+                if !desiredFrozenFileNames.contains(url.lastPathComponent) {
+                    staleFrozenURLs.append(url)
+                }
+            }
+        }
+
+        let manifestChanged: Bool
+        if targetSignatures.isEmpty {
+            manifestChanged = (existingManifest != nil)
+        } else if let existing = existingManifest,
+                  existing.channels.count == targetSignatures.count {
+            manifestChanged = !zip(existing.channels, targetSignatures).allSatisfy {
+                Self.frozenSignaturesMatch($0, $1)
+            }
+        } else {
+            manifestChanged = true
+        }
+
+        return FreezePlan(
+            renderTasks: renderTasks,
+            targetSignatures: targetSignatures,
+            desiredFrozenFileNames: desiredFrozenFileNames,
+            staleFrozenURLs: staleFrozenURLs,
+            manifestChanged: manifestChanged
+        )
+    }
+
+    func setOperatingMode(_ newMode: MixerOperatingMode) {
+        guard newMode != operatingMode, !isLoadingPack, !isFreezingPack else {
+            return
+        }
+
+        if isPlaying {
+            stopAll()
+        }
+
+        if newMode == .liveSet {
+            guard loadedPackURL != nil else {
+                operatingMode = .liveSet
+                return
+            }
+
+            // Salva configurazione corrente (metadata.json) e applica solo eventuali freeze Pre-Insert necessari.
+            // Se nessun Pre-Insert è cambiato, nessun file _frozen/*.wav viene riscritto.
+            saveCurrentPackConfigurationAndFreeze { [weak self] success in
+                guard let self = self, success else { return }
+                self.operatingMode = .liveSet
+                self.reloadActivePackForOperatingMode()
+            }
+        } else {
+            syncLiveNonPreInsertSettingsToLoadedPackMetadata()
+            operatingMode = .prepare
+            if loadedPackURL != nil {
+                reloadActivePackForOperatingMode()
+            }
+        }
+    }
+
+    private func buildChannelSettingsSnapshot(existingMeta: StemPackMetadata?) -> [ChannelEQSettings] {
+        return channels.map { channel in
+            let existingChannelMeta: ChannelEQSettings? = (
+                existingMeta != nil && channel.index < existingMeta!.channelSettings.count
+            ) ? existingMeta!.channelSettings[channel.index] : nil
+
+            let preservedPreInsertActive: Bool?
+            if operatingMode == .liveSet,
+               channel.index < 6,
+               let existing = existingChannelMeta,
+               (channel.isUsingFrozenAudio || existing.isPreInsertActive == false) {
+                preservedPreInsertActive = existing.isPreInsertActive
+            } else {
+                preservedPreInsertActive = channel.index < 6 ? channel.isPreInsertActive : nil
+            }
+
+            // In Live-Set l'EQ live parte spento e flat: preserviamo l'EQ Prepare salvato nel metadata.
+            if operatingMode == .liveSet, let existing = existingChannelMeta {
+                return ChannelEQSettings(
+                    gainDB: Float(channel.gainValue),
+                    lowGainDB: existing.lowGainDB,
+                    midGainDB: existing.midGainDB,
+                    highGainDB: existing.highGainDB,
+                    isEQEnabled: existing.isEQEnabled,
+                    lowFreqHz: existing.lowFreqHz,
+                    lowBandwidth: existing.lowBandwidth,
+                    lfBell: existing.lfBell,
+                    lmfGainDB: existing.lmfGainDB,
+                    lmfFreqHz: existing.lmfFreqHz,
+                    lmfQ: existing.lmfQ,
+                    hmfGainDB: existing.hmfGainDB,
+                    hmfFreqHz: existing.hmfFreqHz,
+                    hmfQ: existing.hmfQ,
+                    midFreqHz: existing.midFreqHz,
+                    midBandwidth: existing.midBandwidth,
+                    highFreqHz: existing.highFreqHz,
+                    highBandwidth: existing.highBandwidth,
+                    hfBell: existing.hfBell,
+                    isPreInsertActive: preservedPreInsertActive,
+                    trackShiftBeats: channel.trackShiftBeats,
+                    isLooping: channel.isLooping,
+                    isInsertActive: channel.isInsertActive,
+                    aux1Send: channel.index < 6 ? channel.aux1Value : nil,
+                    aux2Send: channel.index < 7 ? channel.aux2Value : nil
+                )
+            }
+
+            return ChannelEQSettings(
+                gainDB: Float(channel.gainValue),
+                lowGainDB: Float(channel.lfGainDB),
+                highGainDB: Float(channel.hfGainDB),
+                isEQEnabled: channel.isEQEnabled,
+                lowFreqHz: Float(channel.lfFreqHz),
+                lfBell: channel.isLFBell,
+                lmfGainDB: Float(channel.lmfGainDB),
+                lmfFreqHz: Float(channel.lmfFreqHz),
+                lmfQ: Float(channel.lmfQ),
+                hmfGainDB: Float(channel.hmfGainDB),
+                hmfFreqHz: Float(channel.hmfFreqHz),
+                hmfQ: Float(channel.hmfQ),
+                highFreqHz: Float(channel.hfFreqHz),
+                hfBell: channel.isHFBell,
+                isPreInsertActive: preservedPreInsertActive,
+                trackShiftBeats: channel.trackShiftBeats,
+                isLooping: channel.isLooping,
+                isInsertActive: channel.isInsertActive,
+                aux1Send: channel.index < 6 ? channel.aux1Value : nil,
+                aux2Send: channel.index < 7 ? channel.aux2Value : nil
+            )
+        }
+    }
+
+    private func syncLiveNonPreInsertSettingsToLoadedPackMetadata() {
+        guard let folderURL = loadedPackURL,
+              let idx = availablePacks.firstIndex(where: { $0.folderURL == folderURL }) else {
+            return
+        }
+
+        let existingMeta = availablePacks[idx].metadata
+        availablePacks[idx].metadata = StemPackMetadata(
+            packName: existingMeta.packName,
+            bpm: activePackBPM,
+            isBPMVerified: true,
+            channelSettings: buildChannelSettingsSnapshot(existingMeta: existingMeta),
+            aux1FX: captureFXSlotConfiguration(
+                aux: 1,
+                builtInType: aux1EffectType,
+                builtInNode: aux1FXNode,
+                customNode: aux1CustomFXNode,
+                pluginName: aux1PluginName
+            ),
+            aux2FX: captureFXSlotConfiguration(
+                aux: 2,
+                builtInType: aux2EffectType,
+                builtInNode: aux2FXNode,
+                customNode: aux2CustomFXNode,
+                pluginName: aux2PluginName
+            ),
+            padFX: nil,
+            channelPreInsertFX: existingMeta.channelPreInsertFX,
+            channelInsertFX: channels.map { channel in
+                captureOptionalFXSlotConfiguration(
+                    node: channel.insertFXNode,
+                    pluginName: channel.insertPluginName
+                )
+            },
+            masterFX: captureOptionalFXSlotConfiguration(
+                node: masterFXNode,
+                pluginName: masterPluginName
+            ),
+            leadingTrimSeconds: activePackTrimSeconds > 0.0 ? activePackTrimSeconds : nil
+        )
+    }
+
+    private func reloadActivePackForOperatingMode() {
+        guard let folderURL = loadedPackURL else { return }
+        if let idx = availablePacks.firstIndex(where: { $0.folderURL == folderURL }) {
+            loadStemPack(at: idx, autoPlay: false)
+        }
+    }
+
     func saveCurrentPackConfiguration() {
+        saveCurrentPackConfigurationAndFreeze(onComplete: nil)
+    }
+
+    func saveCurrentPackConfigurationAndFreeze(onComplete: ((Bool) -> Void)? = nil) {
+        guard !isFreezingPack else {
+            onComplete?(false)
+            return
+        }
+
         guard let folderURL = loadedPackURL else {
             packSaveIsError = true
             packSaveMessage = "Nessun pack caricato da salvare."
+            onComplete?(false)
             return
         }
 
         let packIndex = availablePacks.firstIndex { $0.folderURL == folderURL }
         let existingMeta = packIndex.map { availablePacks[$0].metadata }
 
-        let channelSettings: [ChannelEQSettings] = channels.map { channel in
-            ChannelEQSettings(
-                gainDB: Float(channel.gainValue),
-                lowGainDB: Float(channel.lowValue),
-                midGainDB: Float(channel.midValue),
-                highGainDB: Float(channel.highValue),
-                trackShiftBeats: channel.trackShiftBeats,
-                isLooping: channel.isLooping,
-                isInsertActive: channel.isInsertActive,
-                aux1Send: channel.index < 6 ? channel.aux1Value : nil,
-                aux2Send: channel.index < 7 ? channel.aux2Value : nil
+        let channelSettings = buildChannelSettingsSnapshot(existingMeta: existingMeta)
+
+        let channelPreInsertConfigs: [FXSlotConfiguration?] = channels.map { channel in
+            if channel.index >= 6 {
+                return nil
+            }
+            if operatingMode == .liveSet,
+               let existingPre = existingMeta?.channelPreInsertFX,
+               channel.index < existingPre.count,
+               let existingSettings = existingMeta?.channelSettings,
+               channel.index < existingSettings.count,
+               (channel.isUsingFrozenAudio || existingSettings[channel.index].isPreInsertActive == false) {
+                return existingPre[channel.index]
+            }
+            return captureOptionalFXSlotConfiguration(
+                node: channel.preInsertFXNode,
+                pluginName: channel.preInsertPluginName
             )
         }
 
@@ -3571,6 +4607,7 @@ class LiveStemBackend: ObservableObject {
                 pluginName: aux2PluginName
             ),
             padFX: nil,
+            channelPreInsertFX: channelPreInsertConfigs,
             channelInsertFX: channelInsertConfigs,
             masterFX: masterConfig,
             leadingTrimSeconds: activePackTrimSeconds > 0.0 ? activePackTrimSeconds : nil
@@ -3588,13 +4625,472 @@ class LiveStemBackend: ObservableObject {
                 availablePacks[idx].metadata = metadata
             }
 
-            packSaveIsError = false
-            packSaveMessage = "Config salvata per '\(metadata.packName)'"
             print("[STEMPACKS] Configurazione salvata in \(metaURL.path)")
         } catch {
             packSaveIsError = true
             packSaveMessage = "Errore salvataggio: \(error.localizedDescription)"
             print("[STEMPACKS SAVE ERROR] \(error)")
+            onComplete?(false)
+            return
+        }
+
+        if operatingMode == .prepare {
+            freezeCurrentPackStems(
+                folderURL: folderURL,
+                packName: metadata.packName,
+                preInsertConfigs: channelPreInsertConfigs,
+                onComplete: onComplete
+            )
+        } else {
+            packSaveIsError = false
+            packSaveMessage = "Config Live-Set salvata per '\(metadata.packName)'"
+            onComplete?(true)
+        }
+    }
+
+    private struct ChannelFreezeTask {
+        let channelIndex: Int
+        let originalURL: URL
+        let sourceBuffer: AVAudioPCMBuffer
+        let eqSnapshot: FrozenEQSignature?
+        let preInsertConfig: FXSlotConfiguration?
+    }
+
+    private func freezeCurrentPackStems(
+        folderURL: URL,
+        packName: String,
+        preInsertConfigs: [FXSlotConfiguration?],
+        onComplete: ((Bool) -> Void)?
+    ) {
+        let stemCount = min(6, channels.count)
+        var newPreStates = [Data?](repeating: nil, count: 6)
+        for i in 0..<stemCount {
+            let preConfig = i < preInsertConfigs.count ? preInsertConfigs[i] : nil
+            newPreStates[i] = channels[i].isPreInsertActive ? preConfig?.fullStateData : nil
+        }
+
+        let plan = computeFreezePlan(folderURL: folderURL, preInsertConfigs: preInsertConfigs)
+        let hasFrozenOutput = !plan.desiredFrozenFileNames.isEmpty
+
+        // Nessuna modifica a EQ / Pre-Insert né file mancanti: NON riscrivere _frozen/*.wav!
+        if plan.renderTasks.isEmpty && plan.staleFrozenURLs.isEmpty && !plan.manifestChanged {
+            lastFrozenPreInsertStates = newPreStates
+            hasUnfrozenPrepareChanges = false
+            if let idx = availablePacks.firstIndex(where: { $0.folderURL == folderURL }) {
+                availablePacks[idx].hasFrozenAudio = hasFrozenOutput
+            }
+            packSaveIsError = false
+            packSaveMessage = hasFrozenOutput
+                ? "Config salvata per '\(packName)' (file freezati già aggiornati)."
+                : "Config salvata per '\(packName)' (nessun EQ o Pre-Insert attivo da freezare)."
+            onComplete?(true)
+            return
+        }
+
+        // Rimossi/bypassati tutti o alcuni EQ/Pre-Insert, ma nessun canale nuovo/modificato da renderizzare.
+        if plan.renderTasks.isEmpty {
+            let fm = FileManager.default
+            for staleURL in plan.staleFrozenURLs {
+                try? fm.removeItem(at: staleURL)
+            }
+            if plan.targetSignatures.isEmpty {
+                try? fm.removeItem(at: Self.manifestFileURL(for: folderURL))
+                Self.cleanupEmptyFrozenFolderIfNeeded(for: folderURL)
+            } else if let manifestErr = Self.writeFrozenManifest(
+                FrozenPackManifest(channels: plan.targetSignatures),
+                to: folderURL
+            ) {
+                packSaveIsError = true
+                packSaveMessage = manifestErr
+                onComplete?(false)
+                return
+            }
+
+            lastFrozenPreInsertStates = newPreStates
+            hasUnfrozenPrepareChanges = false
+            if let idx = availablePacks.firstIndex(where: { $0.folderURL == folderURL }) {
+                availablePacks[idx].hasFrozenAudio = hasFrozenOutput
+            }
+            packSaveIsError = false
+            packSaveMessage = hasFrozenOutput
+                ? "Config salvata per '\(packName)' (aggiornato indice _frozen)."
+                : "Config salvata per '\(packName)' (file _frozen non più necessari rimossi)."
+            onComplete?(true)
+            return
+        }
+
+        let tasks = plan.renderTasks
+        let staleURLs = plan.staleFrozenURLs
+        let targetSignatures = plan.targetSignatures
+        let expectedPackGen = packLoadGeneration
+        let targetPackURL = folderURL
+
+        isFreezingPack = true
+        freezeStatusMessage = "Freezing EQ/Pre-Insert 0/\(tasks.count)..."
+        packSaveIsError = false
+        packSaveMessage = "Freeze EQ + Pre-Insert in corso per '\(packName)'..."
+
+        packFreezeQueue.async { [weak self] in
+            guard let self = self else { return }
+
+            let fm = FileManager.default
+            let frozenDir = Self.frozenFolderURL(for: targetPackURL)
+
+            do {
+                try fm.createDirectory(at: frozenDir, withIntermediateDirectories: true)
+            } catch {
+                DispatchQueue.main.async {
+                    self.isFreezingPack = false
+                    self.freezeStatusMessage = nil
+                    self.packSaveIsError = true
+                    self.packSaveMessage = "Errore creazione cartella _frozen: \(error.localizedDescription)"
+                    onComplete?(false)
+                }
+                return
+            }
+
+            var renderedCount = 0
+            var firstError: String?
+
+            for (idx, task) in tasks.enumerated() {
+                let stemBase = task.originalURL.deletingPathExtension().lastPathComponent
+                let frozenURL = Self.frozenFileURL(forOriginalURL: task.originalURL, packFolderURL: targetPackURL)
+
+                DispatchQueue.main.async {
+                    self.freezeStatusMessage = "Freeze CH\(task.channelIndex + 1) (\(idx + 1)/\(tasks.count)): \(stemBase)"
+                }
+
+                let renderResult = self.renderFrozenStemBuffer(for: task)
+                if let err = renderResult.error {
+                    firstError = "CH\(task.channelIndex + 1): \(err)"
+                    break
+                }
+
+                guard let renderedBuffer = renderResult.buffer else {
+                    firstError = "CH\(task.channelIndex + 1): buffer renderizzato vuoto."
+                    break
+                }
+
+                if let writeError = Self.writeFrozenWAVBuffer(renderedBuffer, to: frozenURL) {
+                    firstError = "CH\(task.channelIndex + 1): \(writeError)"
+                    break
+                }
+
+                renderedCount += 1
+            }
+
+            if firstError == nil {
+                for staleURL in staleURLs {
+                    try? fm.removeItem(at: staleURL)
+                }
+
+                if targetSignatures.isEmpty {
+                    try? fm.removeItem(at: Self.manifestFileURL(for: targetPackURL))
+                    Self.cleanupEmptyFrozenFolderIfNeeded(for: targetPackURL)
+                } else if let manifestErr = Self.writeFrozenManifest(
+                    FrozenPackManifest(channels: targetSignatures),
+                    to: targetPackURL
+                ) {
+                    firstError = manifestErr
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.isFreezingPack = false
+                self.freezeStatusMessage = nil
+
+                if let err = firstError {
+                    self.packSaveIsError = true
+                    self.packSaveMessage = "Errore freeze: \(err)"
+                    print("[FREEZE ERROR] \(err)")
+                    onComplete?(false)
+                    return
+                }
+
+                if self.loadedPackURL == targetPackURL && self.packLoadGeneration == expectedPackGen {
+                    self.lastFrozenPreInsertStates = newPreStates
+                    self.hasUnfrozenPrepareChanges = false
+                }
+
+                if let idx = self.availablePacks.firstIndex(where: { $0.folderURL == targetPackURL }) {
+                    self.availablePacks[idx].hasFrozenAudio = hasFrozenOutput
+                }
+
+                self.packSaveIsError = false
+                self.packSaveMessage = "Salvate & Freezate \(renderedCount) tracce (EQ / Pre-Insert) per '\(packName)'."
+                print("[FREEZE] Completato freeze EQ/Pre-Insert di \(renderedCount) tracce in \(frozenDir.path)")
+                onComplete?(true)
+            }
+        }
+    }
+
+    private func renderFrozenStemBuffer(for task: ChannelFreezeTask) -> (buffer: AVAudioPCMBuffer?, error: String?) {
+        let renderFormat = AudioChannelStrip.targetFormat
+        let sampleRate = renderFormat.sampleRate
+        let totalSourceFrames = Int(task.sourceBuffer.frameLength)
+        guard totalSourceFrames > 0 else {
+            return (nil, "Buffer sorgente vuoto.")
+        }
+        guard task.eqSnapshot != nil || task.preInsertConfig != nil else {
+            return (nil, "Nessun processamento EQ o Pre-Insert da renderizzare.")
+        }
+
+        let maxFrames: AVAudioFrameCount = 4096
+
+        var offlineEQ: AVAudioUnitEQ?
+        if let eq = task.eqSnapshot {
+            let eqUnit = AVAudioUnitEQ(numberOfBands: 4)
+            AudioChannelStrip.configureSSL4000EQBands(
+                on: eqUnit,
+                isEQEnabled: eq.isEQEnabled,
+                lfGainDB: Double(eq.lfGainDB),
+                lfFreqHz: Double(eq.lfFreqHz),
+                isLFBell: eq.lfBell,
+                lmfGainDB: Double(eq.lmfGainDB),
+                lmfFreqHz: Double(eq.lmfFreqHz),
+                lmfQ: Double(eq.lmfQ),
+                hmfGainDB: Double(eq.hmfGainDB),
+                hmfFreqHz: Double(eq.hmfFreqHz),
+                hmfQ: Double(eq.hmfQ),
+                hfGainDB: Double(eq.hfGainDB),
+                hfFreqHz: Double(eq.hfFreqHz),
+                isHFBell: eq.hfBell
+            )
+            eqUnit.globalGain = 0.0
+            eqUnit.bypass = false
+            if eqUnit.auAudioUnit.maximumFramesToRender < maxFrames {
+                eqUnit.auAudioUnit.maximumFramesToRender = maxFrames
+            }
+            offlineEQ = eqUnit
+        }
+
+        var offlinePreUnit: AVAudioUnit?
+        var offlinePreInFmt: AVAudioFormat?
+        var offlinePreOutFmt: AVAudioFormat?
+
+        if let preConfig = task.preInsertConfig {
+            if let descData = preConfig.componentDescription {
+                let desc = AudioComponentDescription(
+                    componentType: descData.componentType,
+                    componentSubType: descData.componentSubType,
+                    componentManufacturer: descData.componentManufacturer,
+                    componentFlags: 0,
+                    componentFlagsMask: 0
+                )
+
+                let sem = DispatchSemaphore(value: 0)
+                var instantiatedUnit: AVAudioUnit?
+                var instantiateError: Error?
+
+                AVAudioUnit.instantiate(with: desc, options: []) { unit, error in
+                    instantiatedUnit = unit
+                    instantiateError = error
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + 15.0)
+
+                if let err = instantiateError {
+                    return (nil, "Plugin Pre-Insert non istanziabile: \(err.localizedDescription)")
+                }
+                guard let unit = instantiatedUnit else {
+                    return (nil, "Timeout istanziazione plugin Pre-Insert '\(preConfig.pluginName ?? "AU")'.")
+                }
+
+                switch negotiatePluginFormats(for: unit, engineSampleRate: sampleRate) {
+                case .valid(let inFmt, let outFmt):
+                    applyFullState(preConfig.fullStateData, to: unit)
+                    applyBuiltInFXParameters(preConfig.builtInParameters, to: unit)
+                    unit.auAudioUnit.shouldBypassEffect = false
+                    if unit.auAudioUnit.maximumFramesToRender < maxFrames {
+                        unit.auAudioUnit.maximumFramesToRender = maxFrames
+                    }
+                    offlinePreUnit = unit
+                    offlinePreInFmt = inFmt
+                    offlinePreOutFmt = outFmt
+                case .invalid(let reason):
+                    return (nil, reason)
+                }
+            } else {
+                let builtInType = AuxEffectType(rawValue: preConfig.builtInEffectRawValue) ?? .reverb
+                let unit = makeAuxEffectNode(for: builtInType, aux: 0, reverbPreset: .largeHall)
+                applyFullState(preConfig.fullStateData, to: unit)
+                applyBuiltInFXParameters(preConfig.builtInParameters, to: unit)
+                unit.auAudioUnit.shouldBypassEffect = false
+                if unit.auAudioUnit.maximumFramesToRender < maxFrames {
+                    unit.auAudioUnit.maximumFramesToRender = maxFrames
+                }
+                offlinePreUnit = unit
+                offlinePreInFmt = validatedPluginFormat(unit.inputFormat(forBus: 0))
+                offlinePreOutFmt = validatedPluginFormat(unit.outputFormat(forBus: 0))
+            }
+        }
+
+        let offlineEngine = AVAudioEngine()
+        let offlinePlayer = AVAudioPlayerNode()
+        let preInAdapter = AVAudioMixerNode()
+        let preOutAdapter = AVAudioMixerNode()
+
+        offlineEngine.attach(offlinePlayer)
+        if let eqUnit = offlineEQ {
+            offlineEngine.attach(eqUnit)
+        }
+        if let preUnit = offlinePreUnit {
+            offlineEngine.attach(preInAdapter)
+            offlineEngine.attach(preUnit)
+            offlineEngine.attach(preOutAdapter)
+            preInAdapter.outputVolume = 1.0
+            preOutAdapter.outputVolume = 1.0
+        }
+
+        var upstreamNode: AVAudioNode = offlinePlayer
+        if let eqUnit = offlineEQ {
+            offlineEngine.connect(upstreamNode, to: eqUnit, format: renderFormat)
+            upstreamNode = eqUnit
+        }
+        if let preUnit = offlinePreUnit,
+           let preInFmt = offlinePreInFmt,
+           let preOutFmt = offlinePreOutFmt {
+            offlineEngine.connect(upstreamNode, to: preInAdapter, format: renderFormat)
+            offlineEngine.connect(preInAdapter, to: preUnit, format: preInFmt)
+            offlineEngine.connect(preUnit, to: preOutAdapter, format: preOutFmt)
+            upstreamNode = preOutAdapter
+        }
+
+        offlineEngine.connect(upstreamNode, to: offlineEngine.mainMixerNode, format: renderFormat)
+        offlineEngine.connect(offlineEngine.mainMixerNode, to: offlineEngine.outputNode, format: renderFormat)
+        offlineEngine.mainMixerNode.outputVolume = 1.0
+
+        do {
+            try offlineEngine.enableManualRenderingMode(.offline, format: renderFormat, maximumFrameCount: maxFrames)
+            offlineEngine.prepare()
+            try offlineEngine.start()
+        } catch {
+            return (nil, "Errore avvio offline engine: \(error.localizedDescription)")
+        }
+
+        defer {
+            offlinePlayer.stop()
+            offlineEngine.stop()
+            offlineEngine.disableManualRenderingMode()
+        }
+
+        let eqLatency = offlineEQ.map { Int(($0.auAudioUnit.latency * sampleRate).rounded()) } ?? 0
+        let pluginLatency = offlinePreUnit.map { Int(($0.auAudioUnit.latency * sampleRate).rounded()) } ?? 0
+        let latencyFrames = max(0, eqLatency + pluginLatency)
+
+        offlinePlayer.volume = 1.0
+        offlinePlayer.scheduleBuffer(task.sourceBuffer, at: nil, options: [], completionHandler: nil)
+
+        let tailFrames = latencyFrames + Int(maxFrames) * 2
+        if tailFrames > 0,
+           let tailCount = AVAudioFrameCount(exactly: tailFrames),
+           let silenceTail = AVAudioPCMBuffer(pcmFormat: renderFormat, frameCapacity: tailCount),
+           let tailData = silenceTail.floatChannelData {
+            let zeroBytes = Int(tailCount) * MemoryLayout<Float>.size
+            for ch in 0..<Int(renderFormat.channelCount) {
+                memset(tailData[ch], 0, zeroBytes)
+            }
+            silenceTail.frameLength = tailCount
+            offlinePlayer.scheduleBuffer(silenceTail, at: nil, options: [], completionHandler: nil)
+        }
+
+        offlinePlayer.play()
+
+        guard let outCapacity = AVAudioFrameCount(exactly: totalSourceFrames),
+              let outBuffer = AVAudioPCMBuffer(pcmFormat: renderFormat, frameCapacity: outCapacity),
+              let outChannels = outBuffer.floatChannelData,
+              let scratch = AVAudioPCMBuffer(pcmFormat: renderFormat, frameCapacity: maxFrames),
+              let scratchChannels = scratch.floatChannelData else {
+            return (nil, "Memoria insufficiente per il buffer di freeze.")
+        }
+        outBuffer.frameLength = outCapacity
+
+        let channelCount = Int(renderFormat.channelCount)
+        var framesToDiscard = latencyFrames
+        var writtenFrames = 0
+        let totalToRender = totalSourceFrames + latencyFrames
+        var renderedSoFar = 0
+
+        while writtenFrames < totalSourceFrames {
+            let remainingNeeded = totalToRender - renderedSoFar
+            let framesThisCall = min(maxFrames, AVAudioFrameCount(max(1, remainingNeeded)))
+            scratch.frameLength = 0
+
+            do {
+                let status = try offlineEngine.renderOffline(framesThisCall, to: scratch)
+                if status == .error {
+                    return (nil, "Errore di rendering offline AU.")
+                }
+
+                let produced = Int(scratch.frameLength)
+                if produced == 0 {
+                    if status == .insufficientDataFromInputNode {
+                        return (nil, "Rendering offline incompleto: input esaurito dopo \(writtenFrames)/\(totalSourceFrames) frame.")
+                    }
+                    return (nil, "Rendering offline senza avanzamento (stato \(status)) dopo \(writtenFrames)/\(totalSourceFrames) frame.")
+                }
+
+                renderedSoFar += produced
+
+                var srcOffset = 0
+                if framesToDiscard > 0 {
+                    let drop = min(framesToDiscard, produced)
+                    framesToDiscard -= drop
+                    srcOffset += drop
+                }
+
+                let available = produced - srcOffset
+                if available > 0 && writtenFrames < totalSourceFrames {
+                    let copyCount = min(available, totalSourceFrames - writtenFrames)
+                    let byteCount = copyCount * MemoryLayout<Float>.size
+                    for ch in 0..<channelCount {
+                        memcpy(
+                            outChannels[ch].advanced(by: writtenFrames),
+                            scratchChannels[ch].advanced(by: srcOffset),
+                            byteCount
+                        )
+                    }
+                    writtenFrames += copyCount
+                }
+            } catch {
+                return (nil, "Errore renderOffline: \(error.localizedDescription)")
+            }
+        }
+
+        guard writtenFrames == totalSourceFrames else {
+            return (nil, "Rendering offline incompleto: prodotti \(writtenFrames) frame su \(totalSourceFrames). Il WAV freezed non verrà salvato.")
+        }
+
+        return (outBuffer, nil)
+    }
+
+    private static func writeFrozenWAVBuffer(_ buffer: AVAudioPCMBuffer, to destinationURL: URL) -> String? {
+        let folder = destinationURL.deletingLastPathComponent()
+        let tempURL = folder.appendingPathComponent(".__freeze_\(UUID().uuidString).wav")
+        let wavSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: buffer.format.sampleRate,
+            AVNumberOfChannelsKey: Int(buffer.format.channelCount),
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+
+        do {
+            do {
+                let outFile = try AVAudioFile(forWriting: tempURL, settings: wavSettings)
+                try outFile.write(from: buffer)
+            }
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: tempURL)
+            } else {
+                try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+            }
+            return nil
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            return "Impossibile scrivere file freezed '\(destinationURL.lastPathComponent)': \(error.localizedDescription)"
         }
     }
 
@@ -3646,19 +5142,9 @@ class LiveStemBackend: ObservableObject {
 
         var updatedSettings = metadata.channelSettings
         if updatedSettings.count < channels.count {
+            let snapshot = buildChannelSettingsSnapshot(existingMeta: metadata)
             for i in updatedSettings.count..<channels.count {
-                let ch = channels[i]
-                updatedSettings.append(ChannelEQSettings(
-                    gainDB: Float(ch.gainValue),
-                    lowGainDB: Float(ch.lowValue),
-                    midGainDB: Float(ch.midValue),
-                    highGainDB: Float(ch.highValue),
-                    trackShiftBeats: ch.trackShiftBeats,
-                    isLooping: ch.isLooping,
-                    isInsertActive: ch.isInsertActive,
-                    aux1Send: ch.index < 6 ? ch.aux1Value : nil,
-                    aux2Send: ch.index < 7 ? ch.aux2Value : nil
-                ))
+                updatedSettings.append(snapshot[i])
             }
         }
 
@@ -5227,7 +6713,7 @@ class LiveStemBackend: ObservableObject {
             }
 
         let stemChannelCount = min(6, channels.count)
-        var targetURLs = [URL?](repeating: nil, count: stemChannelCount)
+        var originalTargetURLs = [URL?](repeating: nil, count: stemChannelCount)
 
         for i in 0..<stemChannelCount {
             let explicitStem = audioFiles.first {
@@ -5235,8 +6721,33 @@ class LiveStemBackend: ObservableObject {
                     .lastPathComponent.lowercased() == "stem\(i + 1)"
             }
 
-            targetURLs[i] = explicitStem ??
+            originalTargetURLs[i] = explicitStem ??
                 (i < audioFiles.count ? audioFiles[i] : nil)
+        }
+
+        let activeModeAtStart = operatingMode
+        var effectiveURLs = [URL?](repeating: nil, count: stemChannelCount)
+        var isFrozenFlags = [Bool](repeating: false, count: stemChannelCount)
+
+        let savedPreInserts = pack.metadata.channelPreInsertFX
+        let savedChannelSettings = pack.metadata.channelSettings
+
+        for i in 0..<stemChannelCount {
+            guard let origURL = originalTargetURLs[i] else { continue }
+            let savedPreConfig = (savedPreInserts != nil && i < savedPreInserts!.count) ? savedPreInserts![i] : nil
+            let savedPreActive = (i < savedChannelSettings.count) ? (savedChannelSettings[i].isPreInsertActive ?? true) : true
+            let hasFrozenPreInsert = savedPreActive && savedPreConfig != nil
+            let hasFrozenEQ = (i < savedChannelSettings.count) ? (Self.makeFrozenEQSignature(from: savedChannelSettings[i]) != nil) : false
+            if activeModeAtStart == .liveSet && (hasFrozenPreInsert || hasFrozenEQ) {
+                let frozenURL = Self.frozenFileURL(forOriginalURL: origURL, packFolderURL: pack.folderURL)
+                if fm.fileExists(atPath: frozenURL.path) {
+                    effectiveURLs[i] = frozenURL
+                    isFrozenFlags[i] = true
+                    continue
+                }
+            }
+            effectiveURLs[i] = origURL
+            isFrozenFlags[i] = false
         }
 
         let loadID = UUID()
@@ -5256,6 +6767,19 @@ class LiveStemBackend: ObservableObject {
         )
 
         let totalChannels = channels.count
+        var targetPreInsertConfigs = [FXSlotConfiguration?](repeating: nil, count: totalChannels)
+        if let savedPreInserts = savedPreInserts {
+            for i in 0..<min(stemChannelCount, savedPreInserts.count) {
+                let savedPreActive = (i < savedChannelSettings.count) ? (savedChannelSettings[i].isPreInsertActive ?? true) : true
+                // In Live-Set su tracce con Pre-Insert freezato o in bypass, scarica il plugin da CPU/RAM.
+                if activeModeAtStart == .liveSet && (isFrozenFlags[i] || !savedPreActive) {
+                    targetPreInsertConfigs[i] = nil
+                } else {
+                    targetPreInsertConfigs[i] = savedPreInserts[i]
+                }
+            }
+        }
+
         let savedInserts = pack.metadata.channelInsertFX
         let hasNewInsertSchema = (savedInserts != nil)
 
@@ -5270,6 +6794,7 @@ class LiveStemBackend: ObservableObject {
             }
         }
 
+        var preInsertCandidates = [InstantiatedPluginCandidate?](repeating: nil, count: totalChannels)
         var insertCandidates = [InstantiatedPluginCandidate?](repeating: nil, count: totalChannels)
         var masterCandidate: InstantiatedPluginCandidate?
         var aux1Candidate: InstantiatedPluginCandidate?
@@ -5277,7 +6802,8 @@ class LiveStemBackend: ObservableObject {
 
         let decodeGroup = DispatchGroup()
         for i in 0..<stemChannelCount {
-            guard let url = targetURLs[i] else { continue }
+            guard let url = effectiveURLs[i] else { continue }
+            let skipNorm = isFrozenFlags[i]
             if let reused = channels[i].reusableDecodedAudio(for: url) {
                 decodedResults[i] = reused
                 continue
@@ -5297,7 +6823,8 @@ class LiveStemBackend: ObservableObject {
                 }
                 let decoded = AudioChannelStrip.decodeStereoBuffer(
                     from: url,
-                    channelIndex: i
+                    channelIndex: i,
+                    skipNormalization: skipNorm
                 )
                 lock.lock()
                 decodedResults[i] = decoded
@@ -5349,6 +6876,19 @@ class LiveStemBackend: ObservableObject {
         }
 
         let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+
+        for i in 0..<stemChannelCount {
+            beginPluginLoadIfNeeded(
+                config: targetPreInsertConfigs[i],
+                currentCustomNode: channels[i].preInsertFXNode,
+                engineSampleRate: engineSampleRate,
+                group: group
+            ) { candidate in
+                lock.lock()
+                preInsertCandidates[i] = candidate
+                lock.unlock()
+            }
+        }
 
         for i in 0..<totalChannels {
             beginPluginLoadIfNeeded(
@@ -5409,7 +6949,7 @@ class LiveStemBackend: ObservableObject {
                 let applyStart = HostTimeClock.nowTicks()
                 self.isLoadingPack = false
 
-                // 1. Ripristina Gain, EQ, BPM e Track Shift per canale.
+                // 1. Ripristina Gain, EQ parametrico + filtri HP/LP, BPM e Track Shift per canale.
                 let packBPM: Double
                 if hasVerifiedSavedBPM && pack.metadata.bpm > 0 {
                     packBPM = pack.metadata.bpm
@@ -5428,35 +6968,100 @@ class LiveStemBackend: ObservableObject {
                 self.bpmTapTimestamps.removeAll()
                 self.lastControllerAux2TimeWriteTicks = 0
                 self.lastControllerAux2FeedbackWriteTicks = 0
+
+                self.isApplyingPackConfigurationState = true
                 let savedChannels = pack.metadata.channelSettings
                 for i in 0..<self.channels.count {
+                    let ch = self.channels[i]
+
                     if i < savedChannels.count {
                         let s = savedChannels[i]
-                        self.channels[i].gainValue = max(-12.0, min(12.0, Double(s.gainDB)))
-                        self.channels[i].lowValue = max(-12.0, min(12.0, Double(s.lowGainDB)))
-                        self.channels[i].midValue = max(-12.0, min(12.0, Double(s.midGainDB)))
-                        self.channels[i].highValue = max(-12.0, min(12.0, Double(s.highGainDB)))
-                        self.channels[i].configureTrackShift(beats: s.trackShiftBeats, bpm: packBPM)
+                        if activeModeAtStart == .liveSet {
+                            // In Live-Set l'EQ è già nel freeze: parte spento e flat, ma resta accendibile ed usabile live.
+                            ch.resetStudioEQForLiveSetInitialState()
+                        } else {
+                            ch.isEQEnabled = s.isEQEnabled ?? true
+
+                            // LF (30..450 Hz, -15..+15 dB, Shelf / Bell)
+                            ch.lfFreqHz = Double(max(30.0, min(450.0, s.lowFreqHz ?? 100.0)))
+                            ch.isLFBell = s.lfBell ?? false
+                            ch.lfGainDB = max(-15.0, min(15.0, Double(s.lowGainDB)))
+
+                            // LMF (200..2500 Hz, -15..+15 dB, Q 0.5..3.0) + fallback da vecchio Mid EQ
+                            if let lmfGain = s.lmfGainDB {
+                                ch.lmfGainDB = max(-15.0, min(15.0, Double(lmfGain)))
+                                ch.lmfFreqHz = Double(max(200.0, min(2500.0, s.lmfFreqHz ?? 1000.0)))
+                                ch.lmfQ = Double(max(0.5, min(3.0, s.lmfQ ?? 1.5)))
+                            } else if abs(s.midGainDB) >= 0.01 && Double(s.midFreqHz ?? 1000.0) <= 1800.0 {
+                                ch.lmfGainDB = max(-15.0, min(15.0, Double(s.midGainDB)))
+                                ch.lmfFreqHz = Double(max(200.0, min(2500.0, s.midFreqHz ?? 1000.0)))
+                                let legacyQ = AudioChannelStrip.qFactor(fromBandwidth: Double(s.midBandwidth ?? 1.0))
+                                ch.lmfQ = max(0.5, min(3.0, legacyQ))
+                            } else {
+                                ch.lmfGainDB = 0.0
+                                ch.lmfFreqHz = 1000.0
+                                ch.lmfQ = 1.5
+                            }
+
+                            // HMF (600..7000 Hz, -15..+15 dB, Q 0.5..3.0) + fallback da vecchio Mid EQ se >1800 Hz
+                            if let hmfGain = s.hmfGainDB {
+                                ch.hmfGainDB = max(-15.0, min(15.0, Double(hmfGain)))
+                                ch.hmfFreqHz = Double(max(600.0, min(7000.0, s.hmfFreqHz ?? 3000.0)))
+                                ch.hmfQ = Double(max(0.5, min(3.0, s.hmfQ ?? 1.5)))
+                            } else if abs(s.midGainDB) >= 0.01 && Double(s.midFreqHz ?? 1000.0) > 1800.0 {
+                                ch.hmfGainDB = max(-15.0, min(15.0, Double(s.midGainDB)))
+                                ch.hmfFreqHz = Double(max(600.0, min(7000.0, s.midFreqHz ?? 3000.0)))
+                                let legacyQ = AudioChannelStrip.qFactor(fromBandwidth: Double(s.midBandwidth ?? 1.0))
+                                ch.hmfQ = max(0.5, min(3.0, legacyQ))
+                            } else {
+                                ch.hmfGainDB = 0.0
+                                ch.hmfFreqHz = 3000.0
+                                ch.hmfQ = 1.5
+                            }
+
+                            // HF (1500..16000 Hz, -15..+15 dB, Shelf / Bell)
+                            ch.hfFreqHz = Double(max(1500.0, min(16000.0, s.highFreqHz ?? 8000.0)))
+                            ch.isHFBell = s.hfBell ?? false
+                            ch.hfGainDB = max(-15.0, min(15.0, Double(s.highGainDB)))
+                        }
+
+                        ch.gainValue = max(-12.0, min(12.0, Double(s.gainDB)))
+                        ch.isPreInsertActive = s.isPreInsertActive ?? true
+                        ch.configureTrackShift(beats: s.trackShiftBeats, bpm: packBPM)
                         if let insertActive = s.isInsertActive {
-                            self.channels[i].isInsertActive = insertActive
+                            ch.isInsertActive = insertActive
                         }
                         if i < 6, let aux1Send = s.aux1Send {
-                            self.channels[i].aux1Value = max(0.0, min(100.0, aux1Send))
+                            ch.aux1Value = max(0.0, min(100.0, aux1Send))
                         }
                         if i < 7, let aux2Send = s.aux2Send {
-                            self.channels[i].aux2Value = max(0.0, min(100.0, aux2Send))
+                            ch.aux2Value = max(0.0, min(100.0, aux2Send))
                         }
                     } else {
-                        self.channels[i].gainValue = 0.0
-                        self.channels[i].lowValue = 0.0
-                        self.channels[i].midValue = 0.0
-                        self.channels[i].highValue = 0.0
-                        self.channels[i].configureTrackShift(beats: 0, bpm: packBPM)
+                        if activeModeAtStart == .liveSet {
+                            ch.resetStudioEQForLiveSetInitialState()
+                        } else {
+                            ch.resetStudioEQToDefaults()
+                        }
+                        ch.gainValue = 0.0
+                        ch.isPreInsertActive = true
+                        ch.configureTrackShift(beats: 0, bpm: packBPM)
                     }
                 }
+                self.isApplyingPackConfigurationState = false
 
-                // 2. Risolvi e applica configurazione FX (Insert per canale + Master + AUX1/2).
+                // 2. Risolvi e applica configurazione FX (Pre-Insert + Insert Pad per canale + Master + AUX1/2).
                 let fxStart = HostTimeClock.nowTicks()
+                let preInsertPlans: [ResolvedFXSlotPlan] = (0..<self.channels.count).map { i in
+                    guard i < stemChannelCount else { return .noChange }
+                    return self.resolveOptionalSlotPlan(
+                        config: targetPreInsertConfigs[i],
+                        currentNode: self.channels[i].preInsertFXNode,
+                        shouldClearWhenNil: true,
+                        candidate: preInsertCandidates[i]
+                    )
+                }
+
                 let insertPlans: [ResolvedFXSlotPlan] = (0..<self.channels.count).map { i in
                     self.resolveOptionalSlotPlan(
                         config: targetInsertConfigs[i],
@@ -5487,6 +7092,13 @@ class LiveStemBackend: ObservableObject {
                     candidate: aux2Candidate
                 )
 
+                for i in 0..<preInsertPlans.count {
+                    if case .noChange = preInsertPlans[i] {} else {
+                        self.pluginWindowManager.closeWindow(for: .channelPreInsert(i))
+                        self.channels[i].preInsertLoadRequestID = UUID()
+                    }
+                }
+
                 for i in 0..<insertPlans.count {
                     if case .noChange = insertPlans[i] {} else {
                         self.pluginWindowManager.closeWindow(for: .channelInsert(i))
@@ -5510,12 +7122,14 @@ class LiveStemBackend: ObservableObject {
                 }
 
                 let needsGraphRebuild =
+                    preInsertPlans.contains(where: { $0.requiresGraphRebuild }) ||
                     insertPlans.contains(where: { $0.requiresGraphRebuild }) ||
                     masterPlan.requiresGraphRebuild ||
                     aux1Plan.requiresGraphRebuild ||
                     aux2Plan.requiresGraphRebuild
 
                 let needsStateMutation =
+                    preInsertPlans.contains(where: { $0.requiresStateMutation }) ||
                     insertPlans.contains(where: { $0.requiresStateMutation }) ||
                     masterPlan.requiresStateMutation ||
                     aux1Plan.requiresStateMutation ||
@@ -5528,6 +7142,9 @@ class LiveStemBackend: ObservableObject {
 
                 let applyMutations = {
                     let t0 = HostTimeClock.nowTicks()
+                    for i in 0..<preInsertPlans.count {
+                        self.applyResolvedSlotPlan(preInsertPlans[i], slot: .channelPreInsert(i))
+                    }
                     for i in 0..<insertPlans.count {
                         self.applyResolvedSlotPlan(insertPlans[i], slot: .channelInsert(i))
                     }
@@ -5579,6 +7196,7 @@ class LiveStemBackend: ObservableObject {
                 // 3. Installa i buffer audio decodificati.
                 let audioStart = HostTimeClock.nowTicks()
                 let packTrimSeconds = max(0.0, pack.metadata.leadingTrimSeconds ?? 0.0)
+                self.originalStemURLsByChannel = originalTargetURLs
                 for i in 0..<stemChannelCount {
                     let savedLoop = (i < savedChannels.count) ? savedChannels[i].isLooping : false
                     if let decoded = decodedResults[i] {
@@ -5587,7 +7205,8 @@ class LiveStemBackend: ObservableObject {
                             buffer: decoded.buffer,
                             loop: savedLoop,
                             autoPlay: false,
-                            initialTrimSeconds: packTrimSeconds
+                            initialTrimSeconds: packTrimSeconds,
+                            isFrozen: isFrozenFlags[i]
                         )
                     } else {
                         self.channels[i].clearAudio()
@@ -5598,6 +7217,24 @@ class LiveStemBackend: ObservableObject {
                 for i in stemChannelCount..<self.channels.count {
                     self.channels[i].clearAudio()
                 }
+
+                for i in 0..<stemChannelCount {
+                    let savedPre = (savedPreInserts != nil && i < savedPreInserts!.count) ? savedPreInserts![i] : nil
+                    self.lastFrozenPreInsertStates[i] = self.channels[i].preInsertFXNode.flatMap { self.encodeFullState(for: $0) } ?? savedPre?.fullStateData
+                }
+                if self.operatingMode == .prepare {
+                    let currentPreConfigs: [FXSlotConfiguration?] = (0..<stemChannelCount).map { i in
+                        self.captureOptionalFXSlotConfiguration(
+                            node: self.channels[i].preInsertFXNode,
+                            pluginName: self.channels[i].preInsertPluginName
+                        )
+                    }
+                    let freezePlan = self.computeFreezePlan(folderURL: pack.folderURL, preInsertConfigs: currentPreConfigs)
+                    self.hasUnfrozenPrepareChanges = !freezePlan.renderTasks.isEmpty || !freezePlan.staleFrozenURLs.isEmpty || freezePlan.manifestChanged
+                } else {
+                    self.hasUnfrozenPrepareChanges = false
+                }
+
                 self.activePackTrimSeconds = packTrimSeconds
                 self.refreshHasLoadedStemState()
                 let audioMs = HostTimeClock.milliseconds(from: audioStart)
@@ -5618,7 +7255,7 @@ class LiveStemBackend: ObservableObject {
                     ))
                 }
 
-                print("[STEMPACKS] Caricato pack '\(self.loadedPackName)' (\(audioFiles.count) file)")
+                print("[STEMPACKS] Caricato pack '\(self.loadedPackName)' [\(self.operatingMode.displayName)] (\(audioFiles.count) file)")
 
                 if autoPlay {
                     self.playAll()
@@ -5632,6 +7269,62 @@ class LiveStemBackend: ObservableObject {
         slot: AuxPluginSlot
     ) {
         switch slot {
+        case .channelPreInsert(let index):
+            guard index >= 0 && index < min(6, channels.count) else { return }
+            let channel = channels[index]
+
+            switch plan {
+            case .noChange:
+                channel.applyPreInsertBypassState()
+
+            case .clearToNone(let error):
+                detachAndClearNode(channel.preInsertFXNode)
+                channel.preInsertFXNode = nil
+                channel.preInsertInputFormat = nil
+                channel.preInsertOutputFormat = nil
+                channel.preInsertPluginName = nil
+                channel.preInsertPluginError = error
+
+            case .keepExistingAndApplyState(let stateData, let builtInParameters):
+                if let target = channel.preInsertFXNode {
+                    applyFullState(stateData, to: target)
+                    applyBuiltInFXParameters(builtInParameters, to: target)
+                    channel.applyPreInsertBypassState()
+                }
+                channel.preInsertPluginError = nil
+
+            case .applyCustomPlugin(let plugin, let name, let inFmt, let outFmt, let stateData, let builtInParameters):
+                detachAndClearNode(channel.preInsertFXNode)
+                channel.preInsertFXNode = plugin
+                channel.preInsertInputFormat = inFmt
+                channel.preInsertOutputFormat = outFmt
+                channel.preInsertPluginName = name
+                channel.preInsertPluginError = nil
+                applyFullState(stateData, to: plugin)
+                applyBuiltInFXParameters(builtInParameters, to: plugin)
+                channel.applyPreInsertBypassState()
+
+            case .applyBuiltIn(let type, let stateData, let builtInParameters):
+                detachAndClearNode(channel.preInsertFXNode)
+                let builtInNode = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
+                channel.preInsertFXNode = builtInNode
+                channel.preInsertInputFormat = validatedPluginFormat(builtInNode.inputFormat(forBus: 0))
+                channel.preInsertOutputFormat = validatedPluginFormat(builtInNode.outputFormat(forBus: 0))
+                channel.preInsertPluginName = type.defaultDisplayName
+                channel.preInsertPluginError = nil
+                applyFullState(stateData, to: builtInNode)
+                applyBuiltInFXParameters(builtInParameters, to: builtInNode)
+                channel.applyPreInsertBypassState()
+
+            case .failedPluginFallback(let error, _):
+                detachAndClearNode(channel.preInsertFXNode)
+                channel.preInsertFXNode = nil
+                channel.preInsertInputFormat = nil
+                channel.preInsertOutputFormat = nil
+                channel.preInsertPluginName = nil
+                channel.preInsertPluginError = error
+            }
+
         case .channelInsert(let index):
             guard index >= 0 && index < channels.count else { return }
             let channel = channels[index]
@@ -5973,6 +7666,7 @@ class LiveStemBackend: ObservableObject {
         }
 
         let wasPlaying = isPlaying
+        originalStemURLsByChannel[index] = url
         channels[index].configureTrackShift(
             beats: channels[index].trackShiftBeats,
             bpm: activePackBPM
@@ -5983,6 +7677,9 @@ class LiveStemBackend: ObservableObject {
             autoPlay: false,
             initialTrimSeconds: activePackTrimSeconds
         )
+        if operatingMode == .prepare {
+            hasUnfrozenPrepareChanges = true
+        }
         refreshHasLoadedStemState()
 
         if wasPlaying && ensureChannelReady(channels[index]) {
@@ -6524,6 +8221,24 @@ class LiveStemBackend: ObservableObject {
             if channel.index < 6 {
                 channel.onPlaybackReachedEnd = { [weak self] in
                     self?.handleChannelPlaybackEnded()
+                }
+                channel.onPreInsertParamsChanged = { [weak self] in
+                    guard let self = self,
+                          !self.isApplyingPackConfigurationState,
+                          self.operatingMode == .prepare,
+                          !self.hasUnfrozenPrepareChanges else {
+                        return
+                    }
+                    self.hasUnfrozenPrepareChanges = true
+                }
+                channel.onStudioEQParamsChanged = { [weak self] in
+                    guard let self = self,
+                          !self.isApplyingPackConfigurationState,
+                          self.operatingMode == .prepare,
+                          !self.hasUnfrozenPrepareChanges else {
+                        return
+                    }
+                    self.hasUnfrozenPrepareChanges = true
                 }
             }
         }
