@@ -965,19 +965,6 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
-    private static let meterDisplayStyleDefaultsKey = "LiveStemPlayer.meterDisplayStyle"
-    /// Barre animate (BAR) o solo testo + spia CLIP (TXT), ricordato tra un avvio e l'altro.
-    /// In TXT le barre non esistono nella UI e il livello non viene pubblicato.
-    @Published var meterDisplayStyle: MeterDisplayStyle = MeterDisplayStyle(
-        rawValue: UserDefaults.standard.string(forKey: "LiveStemPlayer.meterDisplayStyle") ?? ""
-    ) ?? .bars {
-        didSet {
-            guard meterDisplayStyle != oldValue else { return }
-            UserDefaults.standard.set(meterDisplayStyle.rawValue, forKey: Self.meterDisplayStyleDefaultsKey)
-            MeterPeakAccumulator.publishesBarLevel = (meterDisplayStyle == .bars)
-        }
-    }
-
     /// In Live-Set i meter di canale sono bloccati su PRE; in Prepare vale
     /// la scelta PRE/POST dell'utente (che resta salvata).
     var effectiveMeterTapPoint: MeterTapPoint {
@@ -1149,6 +1136,9 @@ class LiveStemBackend: ObservableObject {
     private let coreAudioMonitor = CoreAudioGlitchMonitor()
     private let masterTapGlitchTracker = AudioTapGlitchTracker(label: "MASTER OUT")
     private var lastMeterTimerTicks: UInt64 = 0
+    /// Tick di meter da saltare dopo un aggiornamento lento: i meter possono
+    /// rallentare, l'audio no (il main thread resta libero per il resto).
+    private var meterSkipTicks: Int = 0
     private var aux2ObserverWindowStartTicks: UInt64 = 0
     private var aux2ObserverBurstCount: Int = 0
 
@@ -1279,9 +1269,6 @@ class LiveStemBackend: ObservableObject {
     )
 
     init() {
-        MeterPeakAccumulator.publishesBarLevel = (MeterDisplayStyle(
-            rawValue: UserDefaults.standard.string(forKey: Self.meterDisplayStyleDefaultsKey) ?? ""
-        ) ?? .bars) == .bars
         self.masterLeftMeter = masterLeftMeterAccumulator.model
         self.masterRightMeter = masterRightMeterAccumulator.model
 
@@ -1647,6 +1634,11 @@ class LiveStemBackend: ObservableObject {
             let tickStart = HostTimeClock.nowTicks()
             if self.lastMeterTimerTicks != 0 {
                 let dtMs = HostTimeClock.milliseconds(from: self.lastMeterTimerTicks, to: tickStart)
+                // Main thread in ritardo (anche per il rendering SwiftUI dei
+                // meter, che avviene dopo il tick): rallenta i meter.
+                if dtMs >= 120.0 {
+                    self.meterSkipTicks = max(self.meterSkipTicks, 2)
+                }
                 if dtMs >= 250.0 {
                     PerfLogger.shared.log(String(
                         format: "[LAG TIMER] meterTimer ritardo=%.1f ms (atteso ~66.7ms, contesto: %@)",
@@ -1662,17 +1654,39 @@ class LiveStemBackend: ObservableObject {
                 return
             }
 
-            let now = CFAbsoluteTimeGetCurrent()
-            for channel in self.channels {
-                channel.updateMeterSnapshot(now: now)
+            // Priorita' all'audio: i meter sono secondari.
+            // - finestra non visibile: nessun aggiornamento grafico;
+            // - tick precedente lento: salta qualche tick (i picchi restano
+            //   accumulati in modo atomico e verranno mostrati al tick dopo)
+            //   (la diagnostica dei tap invece gira sempre).
+            var updateMeters = true
+            if self.meterSkipTicks > 0 {
+                self.meterSkipTicks -= 1
+                updateMeters = false
+            } else if !NSApp.occlusionState.contains(.visible) {
+                updateMeters = false
             }
-            self.masterLeftMeterAccumulator.updateSnapshot(now: now)
-            self.masterRightMeterAccumulator.updateSnapshot(now: now)
+
+            let now = CFAbsoluteTimeGetCurrent()
+            if updateMeters {
+                for channel in self.channels {
+                    channel.updateMeterSnapshot(now: now)
+                }
+                self.masterLeftMeterAccumulator.updateSnapshot(now: now)
+                self.masterRightMeterAccumulator.updateSnapshot(now: now)
+            } else {
+                for channel in self.channels {
+                    channel.flushTapDiagnostics()
+                }
+            }
 
             self.masterTapGlitchTracker.flushAndLogIfNeeded(nowTicks: tickStart)
             self.ch7Feedback.flushDiagnosticsIfNeeded(nowTicks: tickStart)
 
             let execMs = HostTimeClock.milliseconds(from: tickStart)
+            if execMs >= 8.0 {
+                self.meterSkipTicks = execMs >= 25.0 ? 4 : 1
+            }
             if execMs >= 25.0 {
                 PerfLogger.shared.log(String(
                     format: "[LAG TIMER] meterTimer exec=%.1f ms",

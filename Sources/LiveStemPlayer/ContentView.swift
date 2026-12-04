@@ -177,28 +177,6 @@ struct HeaderView: View {
                 .buttonStyle(PlainButtonStyle())
                 .disabled(backend.operatingMode == .liveSet)
             }
-
-            Rectangle()
-                .fill(Color.secondary.opacity(0.35))
-                .frame(width: 1, height: 14)
-                .padding(.horizontal, 3)
-
-            // BAR = barre animate, TXT = solo valore di picco + spia CLIP (piu' leggero).
-            ForEach(MeterDisplayStyle.allCases, id: \.self) { style in
-                Button(action: {
-                    self.backend.meterDisplayStyle = style
-                }) {
-                    Text(style.displayName)
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundColor(backend.meterDisplayStyle == style ? Color.white : Color.primary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(backend.meterDisplayStyle == style ? Color.blue.opacity(0.8) : Color.clear)
-                        .cornerRadius(4)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PlainButtonStyle())
-            }
         }
         .padding(3)
         .background(Color.secondary.opacity(0.08))
@@ -524,7 +502,6 @@ enum StripStyle {
     static let smallButtonHeight: CGFloat = 20.0
     static let buttonHeight: CGFloat = 24.0
     static let buttonCorner: CGFloat = 4.0
-    static let clipRed = Color(red: 1.0, green: 0.18, blue: 0.16)
 }
 
 struct StripDivider: View {
@@ -656,7 +633,6 @@ struct ChannelStripHostRoot: View {
         ChannelStripContainerView(
             channel: channel,
             operatingMode: backend.operatingMode,
-            meterStyle: backend.meterDisplayStyle,
             backend: backend,
             returnSlot: returnSlot(for: channel.index),
             onChoosePreInsert: { self.onPick(.preInsert(self.channel.index)) },
@@ -705,7 +681,6 @@ struct MasterStripHostRoot: View {
             pluginError: backend.masterPluginError,
             leftMeter: backend.masterLeftMeter,
             rightMeter: backend.masterRightMeter,
-            meterStyle: backend.meterDisplayStyle,
             onChoose: { self.onPick(.master) },
             onOpenGUI: {
                 let forceGeneric = NSEvent.modifierFlags.contains(.option)
@@ -796,7 +771,6 @@ struct StripFXSlotView: View {
 struct ChannelStripContainerView: View {
     @ObservedObject var channel: AudioChannelStrip
     let operatingMode: MixerOperatingMode
-    let meterStyle: MeterDisplayStyle
     let backend: LiveStemBackend
     let returnSlot: ReturnSlotInfo?
     let onChoosePreInsert: () -> Void
@@ -813,7 +787,7 @@ struct ChannelStripContainerView: View {
             StripDivider()
             eqAndKnobsSection
             StripDivider()
-            ChannelFaderView(channel: channel, meterStyle: meterStyle)
+            ChannelFaderView(channel: channel)
             StripDivider()
             bottomSection
         }
@@ -981,6 +955,8 @@ struct ChannelStripContainerView: View {
 
     private var eqAndKnobsSection: some View {
         VStack(spacing: 3) {
+            // GAIN in cima, sopra EQ e tutti gli altri knob.
+            ChannelGainKnobView(channel: channel)
             eqControlBar
             ChannelKnobsView(channel: channel)
         }
@@ -1094,7 +1070,6 @@ struct MasterStripView: View {
     let pluginError: String?
     let leftMeter: ChannelMeterModel
     let rightMeter: ChannelMeterModel
-    let meterStyle: MeterDisplayStyle
     let onChoose: () -> Void
     let onOpenGUI: () -> Void
 
@@ -1147,35 +1122,20 @@ struct MasterStripView: View {
         )
     }
 
-    @ViewBuilder
     private func metersContent(height: CGFloat) -> some View {
-        if meterStyle == .bars {
-            HStack(alignment: .bottom, spacing: 4) {
-                meterColumn(label: "L", meter: leftMeter, barHeight: masterBarHeight(height))
-                scaleColumn(barHeight: masterBarHeight(height))
-                meterColumn(label: "R", meter: rightMeter, barHeight: masterBarHeight(height))
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: height, alignment: .bottom)
-        } else {
-            // Solo testo: L / R affiancati in alto, nessuna barra animata.
-            HStack(alignment: .top, spacing: 8) {
-                meterColumn(label: "L", meter: leftMeter, barHeight: nil)
-                meterColumn(label: "R", meter: rightMeter, barHeight: nil)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: height, alignment: .top)
+        let barHeight = max(60.0, height - 34.0)
+        return HStack(alignment: .bottom, spacing: 4) {
+            meterColumn(label: "L", meter: leftMeter, barHeight: barHeight)
+            scaleColumn(barHeight: barHeight)
+            meterColumn(label: "R", meter: rightMeter, barHeight: barHeight)
         }
+        .frame(maxWidth: .infinity)
+        .frame(height: height, alignment: .bottom)
     }
 
-    private func masterBarHeight(_ height: CGFloat) -> CGFloat {
-        // readout (CLIP + valore) + spaziatura + etichetta L/R
-        return max(60.0, height - (ChannelMeterView.readoutHeight + 3.0 + 2.0 + 12.0 + 2.0))
-    }
-
-    private func meterColumn(label: String, meter: ChannelMeterModel, barHeight: CGFloat?) -> some View {
+    private func meterColumn(label: String, meter: ChannelMeterModel, barHeight: CGFloat) -> some View {
         VStack(spacing: 2) {
-            ChannelMeterView(meter: meter, barHeight: barHeight, barWidth: 20.0, peakWidth: 40.0)
+            ChannelMeterView(meter: meter, barHeight: barHeight, barWidth: 20.0, peakWidth: 36.0)
             Text(label)
                 .font(.system(size: 10, weight: .bold))
                 .foregroundColor(StripStyle.dimText)
@@ -1185,7 +1145,7 @@ struct MasterStripView: View {
 
     private func scaleColumn(barHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
-            Color.clear.frame(height: ChannelMeterView.readoutHeight + 3.0)
+            Color.clear.frame(height: 18)
             ZStack(alignment: .bottom) {
                 ForEach(scaleTicks, id: \.self) { db in
                     Text(db > 0 ? "+\(db)" : "\(db)")
@@ -1283,6 +1243,27 @@ struct StripKnobView: View {
 
 // MARK: - Gain / Filter / Aux knobs
 
+struct ChannelGainKnobView: View {
+    @ObservedObject var channel: AudioChannelStrip
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            // Larghezza di una colonna della griglia EQ: l'area di trascinamento
+            // resta sul knob e non occupa tutta la riga.
+            StripLinearKnob.make(
+                label: "GAIN",
+                value: $channel.gainValue,
+                range: -12.0...12.0,
+                defaultValue: 0.0,
+                text: KnobFormat.signed(channel.gainValue)
+            )
+            .frame(width: 44)
+            Spacer(minLength: 0)
+        }
+    }
+}
+
 struct ChannelKnobsView: View {
     @ObservedObject var channel: AudioChannelStrip
 
@@ -1290,33 +1271,23 @@ struct ChannelKnobsView: View {
         VStack(spacing: 3) {
             SSL4000EQPanelView(channel: channel)
 
+            // FILTER + mandate sulla stessa griglia a 3 colonne dell'EQ.
             HStack(spacing: 0) {
-                linearKnob(
-                    label: "GAIN",
-                    value: $channel.gainValue,
-                    range: -12.0...12.0,
-                    defaultValue: 0.0,
-                    text: KnobFormat.signed(channel.gainValue)
-                )
-                linearKnob(
+                StripLinearKnob.make(
                     label: "FILTER",
                     value: $channel.filterValue,
                     range: 0.0...100.0,
                     defaultValue: 50.0,
                     text: String(format: "%.0f", channel.filterValue)
                 )
-            }
-            .padding(.horizontal, 6)
-
-            HStack(spacing: 0) {
-                linearKnob(
+                StripLinearKnob.make(
                     label: channel.index == 7 ? "J37 FBK" : "AUX 2",
                     value: $channel.aux2Value,
                     range: 0.0...100.0,
                     defaultValue: 0.0,
                     text: String(format: "%.0f", channel.aux2Value)
                 )
-                linearKnob(
+                StripLinearKnob.make(
                     label: channel.index == 7 ? "J37 TIME" : "AUX 1",
                     value: $channel.aux1Value,
                     range: channel.index == 7 ? 0.0...1000.0 : 0.0...100.0,
@@ -1324,11 +1295,13 @@ struct ChannelKnobsView: View {
                     text: String(format: "%.0f", channel.aux1Value)
                 )
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 2)
         }
     }
+}
 
-    private func linearKnob(
+enum StripLinearKnob {
+    static func make(
         label: String,
         value: Binding<Double>,
         range: ClosedRange<Double>,
@@ -1551,7 +1524,6 @@ struct SSL4000EQPanelView: View {
 
 struct ChannelFaderView: View {
     @ObservedObject var channel: AudioChannelStrip
-    let meterStyle: MeterDisplayStyle
     private let capHeight: CGFloat = 18.0
 
     var body: some View {
@@ -1564,7 +1536,7 @@ struct ChannelFaderView: View {
     private func faderContent(height: CGFloat) -> some View {
         let sliderHeight = max(44.0, height - 20.0)
 
-        return HStack(alignment: meterStyle == .bars ? .bottom : .top, spacing: 8) {
+        return HStack(alignment: .bottom, spacing: 10) {
             VStack(spacing: 3) {
                 Text("\(Int(channel.faderVolume * 100))%")
                     .font(.system(size: 9.5, weight: .bold))
@@ -1576,15 +1548,13 @@ struct ChannelFaderView: View {
 
             ChannelMeterView(
                 meter: channel.meterModel,
-                barHeight: meterStyle == .bars
-                    ? max(20.0, sliderHeight + 15.0 - ChannelMeterView.readoutHeight - 3.0)
-                    : nil,
+                barHeight: sliderHeight - 3.0,
                 barWidth: 14.0,
                 peakWidth: 40.0
             )
         }
         .frame(maxWidth: .infinity)
-        .frame(height: height, alignment: meterStyle == .bars ? .bottom : .top)
+        .frame(height: height, alignment: .bottom)
     }
 
     private func faderTrack(sliderHeight: CGFloat) -> some View {
@@ -1621,23 +1591,34 @@ struct ChannelFaderView: View {
 
 struct ChannelMeterView: View {
     @ObservedObject var meter: ChannelMeterModel
-    /// nil = nessuna barra (stile TXT): solo spia CLIP + valore di picco.
-    var barHeight: CGFloat? = 128.0
+    var barHeight: CGFloat = 128.0
     var barWidth: CGFloat = 10.0
     var peakWidth: CGFloat = 46.0
 
     private let minDB: Float = -48.0
     private let maxDB: Float = 6.0
 
-    /// Altezza del blocco spia CLIP + valore sopra la barra.
-    static let readoutHeight: CGFloat = 8.0 + 3.0 + 15.0
-
     private var fillHeight: CGFloat {
-        let barHeight = self.barHeight ?? 0.0
         guard meter.levelDB > minDB + 0.1 else { return 0.0 }
         let clamped = max(minDB, min(maxDB, meter.levelDB))
         let norm = CGFloat((clamped - minDB) / (maxDB - minDB))
         return max(2.0, norm * barHeight)
+    }
+
+    private var greenThreshold: CGFloat {
+        barHeight * (47.0 / 54.0)
+    }
+
+    private var yellowSpan: CGFloat {
+        barHeight * (1.9 / 54.0)
+    }
+
+    private var redSpan: CGFloat {
+        max(0, barHeight - greenThreshold - yellowSpan)
+    }
+
+    private var zeroDBOffset: CGFloat {
+        -(barHeight * (48.0 / 54.0))
     }
 
     private var formattedPeakText: String {
@@ -1654,10 +1635,10 @@ struct ChannelMeterView: View {
     }
 
     private var peakTextColor: Color {
-        if meter.peak2sDB >= 0.0 {
-            return StripStyle.clipRed
+        if meter.peak2sDB > 0.3 {
+            return .red
         }
-        if meter.peak2sDB >= -6.0 {
+        if meter.peak2sDB >= -0.5 {
             return .yellow
         }
         if meter.peak2sDB > -59.5 {
@@ -1668,29 +1649,6 @@ struct ChannelMeterView: View {
 
     var body: some View {
         VStack(spacing: 3) {
-            readout
-            if barHeight != nil {
-                bar(height: barHeight ?? 0.0)
-            }
-        }
-    }
-
-    /// Spia CLIP (rossa se >= 0 dBFS negli ultimi 2 s) + picco tenuto 2 s.
-    private var readout: some View {
-        VStack(spacing: 3) {
-            HStack(spacing: 3) {
-                Circle()
-                    .fill(meter.isClipping ? StripStyle.clipRed : Color(red: 0.30, green: 0.06, blue: 0.06))
-                    .frame(width: 8, height: 8)
-                    .overlay(
-                        Circle().stroke(Color.black.opacity(0.6), lineWidth: 0.5)
-                    )
-                Text("CLIP")
-                    .font(.system(size: 7, weight: .bold))
-                    .foregroundColor(meter.isClipping ? StripStyle.clipRed : StripStyle.dimText)
-            }
-            .frame(height: 8)
-
             Text(formattedPeakText)
                 .font(.system(size: 9, weight: .bold))
                 .foregroundColor(peakTextColor)
@@ -1702,38 +1660,29 @@ struct ChannelMeterView: View {
                     RoundedRectangle(cornerRadius: 3)
                         .stroke(peakTextColor.opacity(0.45), lineWidth: 0.8)
                 )
-        }
-        .frame(height: ChannelMeterView.readoutHeight)
-    }
 
-    private func bar(height barHeight: CGFloat) -> some View {
-        let greenThreshold = barHeight * (47.0 / 54.0)
-        let yellowSpan = barHeight * (1.9 / 54.0)
-        let redSpan = max(0, barHeight - greenThreshold - yellowSpan)
-        let zeroDBOffset = -(barHeight * (48.0 / 54.0))
-        let fill = fillHeight
+            ZStack(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.black.opacity(0.8))
+                    .frame(width: barWidth, height: barHeight)
 
-        return ZStack(alignment: .bottom) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(Color.black.opacity(0.8))
+                // Segmenti a dimensione fissa, riempiti con scaleEffect:
+                // il livello cambia solo il rendering, mai il layout.
+                // (niente .mask: su macOS 10.15 dentro NSHostingView annidati crasha)
+                VStack(spacing: 0) {
+                    meterSegment(.red, span: redSpan, filled: fillHeight - (greenThreshold + yellowSpan))
+                    meterSegment(.yellow, span: yellowSpan, filled: fillHeight - greenThreshold)
+                    meterSegment(.green, span: greenThreshold, filled: fillHeight)
+                }
                 .frame(width: barWidth, height: barHeight)
 
-            // Segmenti a dimensione fissa, riempiti con scaleEffect:
-            // il livello cambia solo il rendering, mai il layout.
-            // (niente .mask: su macOS 10.15 dentro NSHostingView annidati crasha)
-            VStack(spacing: 0) {
-                meterSegment(.red, span: redSpan, filled: fill - (greenThreshold + yellowSpan))
-                meterSegment(.yellow, span: yellowSpan, filled: fill - greenThreshold)
-                meterSegment(.green, span: greenThreshold, filled: fill)
+                Rectangle()
+                    .fill(Color.white.opacity(0.6))
+                    .frame(width: barWidth + 4, height: 1)
+                    .offset(y: zeroDBOffset)
             }
-            .frame(width: barWidth, height: barHeight)
-
-            Rectangle()
-                .fill(Color.white.opacity(0.6))
-                .frame(width: barWidth + 4, height: 1)
-                .offset(y: zeroDBOffset)
+            .frame(width: barWidth + 4, height: barHeight)
         }
-        .frame(width: barWidth + 4, height: barHeight)
     }
 }
 

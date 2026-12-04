@@ -6,21 +6,11 @@ import Darwin
 
 final class ChannelMeterModel: ObservableObject {
     @Published var levelDB: Float = -60.0
-    /// Picco tenuto 2 s, quantizzato a 0.5 dB (pubblicato solo quando cambia).
     @Published var peak2sDB: Float = -60.0
-    /// true per `MeterPeakAccumulator.clipHoldSeconds` dopo un campione >= 0 dBFS.
-    @Published var isClipping: Bool = false
 }
 
 final class MeterPeakAccumulator {
-    /// Se false (stile TXT) il livello per le barre non viene piu' pubblicato:
-    /// la UI riceve solo picco e clip, quindi molti meno aggiornamenti SwiftUI.
-    /// Letta e scritta solo sul main thread (dal meterTimer / dal backend).
-    static var publishesBarLevel: Bool = true
-    static let clipHoldSeconds: CFAbsoluteTime = 2.0
-
     let model = ChannelMeterModel()
-    private var clipUntil: CFAbsoluteTime = 0.0
     private let pendingPeakBitsPtr: UnsafeMutablePointer<Int32>
     private var smoothedDB: Float = -60.0
     private var recentPeaks: [(time: CFAbsoluteTime, db: Float)] = []
@@ -104,30 +94,20 @@ final class MeterPeakAccumulator {
             }
         }
 
-        if Self.publishesBarLevel {
-            let levelChanged =
-                abs(model.levelDB - smoothedDB) >= 0.25 ||
-                (smoothedDB == -60.0 && model.levelDB != -60.0)
-            if levelChanged {
-                model.levelDB = smoothedDB
-            }
-        } else if model.levelDB != -60.0 {
-            model.levelDB = -60.0
-        }
-
+        // Soglie larghe = meno publish SwiftUI (le barre possono essere
+        // meno fluide, il main thread resta piu' libero).
+        let levelChanged =
+            abs(model.levelDB - smoothedDB) >= 0.5 ||
+            (smoothedDB == -60.0 && model.levelDB != -60.0)
         // Il testo del picco cambia a passi di 0.5 dB: leggibile e con pochi publish.
         let quantizedPeak: Float = max2s <= -59.5 ? -60.0 : (max2s * 2.0).rounded() / 2.0
-        if model.peak2sDB != quantizedPeak {
-            model.peak2sDB = quantizedPeak
-        }
+        let peakChanged = model.peak2sDB != quantizedPeak
 
-        // Spia CLIP: campione >= 0 dBFS (lineare >= 1.0), tenuta accesa per qualche secondo.
-        if linear >= 1.0 {
-            clipUntil = now + Self.clipHoldSeconds
+        if levelChanged {
+            model.levelDB = smoothedDB
         }
-        let clipping = now < clipUntil
-        if model.isClipping != clipping {
-            model.isClipping = clipping
+        if peakChanged {
+            model.peak2sDB = quantizedPeak
         }
     }
 }
@@ -660,6 +640,11 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
     func updateMeterSnapshot(now: CFAbsoluteTime) {
         meterAccumulator.updateSnapshot(now: now)
+        tapGlitchTracker.flushAndLogIfNeeded()
+    }
+
+    /// Solo diagnostica dei tap, senza aggiornare i meter (tick saltati).
+    func flushTapDiagnostics() {
         tapGlitchTracker.flushAndLogIfNeeded()
     }
 
