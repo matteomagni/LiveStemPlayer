@@ -971,6 +971,14 @@ class LiveStemBackend: ObservableObject {
         operatingMode == .liveSet ? .pre : meterTapPoint
     }
 
+    /// Prepare: PAD OFF = bypass vero (meno CPU). Live-Set: mai bypass, solo crossfade.
+    private func applyInsertBypassPolicy() {
+        let hardBypass = operatingMode != .liveSet
+        for channel in channels {
+            channel.usesHardInsertBypass = hardBypass
+        }
+    }
+
     private func applyEffectiveMeterTapPoint() {
         let point = effectiveMeterTapPoint
         for channel in channels {
@@ -1000,6 +1008,7 @@ class LiveStemBackend: ObservableObject {
         didSet {
             guard operatingMode != oldValue else { return }
             applyEffectiveMeterTapPoint()
+            applyInsertBypassPolicy()
         }
     }
     @Published private(set) var isFreezingPack: Bool = false
@@ -1136,6 +1145,9 @@ class LiveStemBackend: ObservableObject {
     private let coreAudioMonitor = CoreAudioGlitchMonitor()
     private let masterTapGlitchTracker = AudioTapGlitchTracker(label: "MASTER OUT")
     private var lastMeterTimerTicks: UInt64 = 0
+    /// Tick di meter da saltare dopo un aggiornamento lento: i meter possono
+    /// rallentare, l'audio no (il main thread resta libero per il resto).
+    private var meterSkipTicks: Int = 0
     private var aux2ObserverWindowStartTicks: UInt64 = 0
     private var aux2ObserverBurstCount: Int = 0
 
@@ -1631,6 +1643,11 @@ class LiveStemBackend: ObservableObject {
             let tickStart = HostTimeClock.nowTicks()
             if self.lastMeterTimerTicks != 0 {
                 let dtMs = HostTimeClock.milliseconds(from: self.lastMeterTimerTicks, to: tickStart)
+                // Main thread in ritardo (anche per il rendering SwiftUI dei
+                // meter, che avviene dopo il tick): rallenta i meter.
+                if dtMs >= 120.0 {
+                    self.meterSkipTicks = max(self.meterSkipTicks, 2)
+                }
                 if dtMs >= 250.0 {
                     PerfLogger.shared.log(String(
                         format: "[LAG TIMER] meterTimer ritardo=%.1f ms (atteso ~66.7ms, contesto: %@)",
@@ -1646,17 +1663,39 @@ class LiveStemBackend: ObservableObject {
                 return
             }
 
-            let now = CFAbsoluteTimeGetCurrent()
-            for channel in self.channels {
-                channel.updateMeterSnapshot(now: now)
+            // Priorita' all'audio: i meter sono secondari.
+            // - finestra non visibile: nessun aggiornamento grafico;
+            // - tick precedente lento: salta qualche tick (i picchi restano
+            //   accumulati in modo atomico e verranno mostrati al tick dopo)
+            //   (la diagnostica dei tap invece gira sempre).
+            var updateMeters = true
+            if self.meterSkipTicks > 0 {
+                self.meterSkipTicks -= 1
+                updateMeters = false
+            } else if !NSApp.occlusionState.contains(.visible) {
+                updateMeters = false
             }
-            self.masterLeftMeterAccumulator.updateSnapshot(now: now)
-            self.masterRightMeterAccumulator.updateSnapshot(now: now)
+
+            let now = CFAbsoluteTimeGetCurrent()
+            if updateMeters {
+                for channel in self.channels {
+                    channel.updateMeterSnapshot(now: now)
+                }
+                self.masterLeftMeterAccumulator.updateSnapshot(now: now)
+                self.masterRightMeterAccumulator.updateSnapshot(now: now)
+            } else {
+                for channel in self.channels {
+                    channel.flushTapDiagnostics()
+                }
+            }
 
             self.masterTapGlitchTracker.flushAndLogIfNeeded(nowTicks: tickStart)
             self.ch7Feedback.flushDiagnosticsIfNeeded(nowTicks: tickStart)
 
             let execMs = HostTimeClock.milliseconds(from: tickStart)
+            if execMs >= 8.0 {
+                self.meterSkipTicks = execMs >= 25.0 ? 4 : 1
+            }
             if execMs >= 25.0 {
                 PerfLogger.shared.log(String(
                     format: "[LAG TIMER] meterTimer exec=%.1f ms",
@@ -1704,6 +1743,7 @@ class LiveStemBackend: ObservableObject {
         channels = channelNames.enumerated().map { index, name in
             AudioChannelStrip(index: index, roleName: name)
         }
+        applyInsertBypassPolicy()
     }
 
     private func connectChannelGraph(_ channel: AudioChannelStrip) {
@@ -1726,6 +1766,7 @@ class LiveStemBackend: ObservableObject {
             nodes.append(channel.insertInputAdapter)
             nodes.append(insertNode)
             nodes.append(channel.insertOutputAdapter)
+            nodes.append(channel.insertDryAdapter)
         }
 
         for node in nodes where node.engine !== engine {
@@ -1784,9 +1825,15 @@ class LiveStemBackend: ObservableObject {
             let outFmt = channel.insertOutputFormat
                 ?? validatedPluginFormat(insertNode.outputFormat(forBus: 0))
 
+            // Mute Gate -> [wet: insertInputAdapter, dry: insertDryAdapter].
+            // ON/OFF del PAD = crossfade fra i due rami (vedi AudioChannelStrip).
             engine.connect(
                 channel.muteGateMixer,
-                to: channel.insertInputAdapter,
+                to: [
+                    AVAudioConnectionPoint(node: channel.insertInputAdapter, bus: 0),
+                    AVAudioConnectionPoint(node: channel.insertDryAdapter, bus: 0)
+                ],
+                fromBus: 0,
                 format: stereoFormat
             )
             engine.connect(
@@ -1802,8 +1849,18 @@ class LiveStemBackend: ObservableObject {
             engine.connect(
                 channel.insertOutputAdapter,
                 to: channel.faderMixerNode,
+                fromBus: 0,
+                toBus: 0,
                 format: stereoFormat
             )
+            engine.connect(
+                channel.insertDryAdapter,
+                to: channel.faderMixerNode,
+                fromBus: 0,
+                toBus: 1,
+                format: stereoFormat
+            )
+            channel.applyInsertBypassState()
         } else {
             engine.connect(
                 channel.muteGateMixer,
@@ -1979,6 +2036,7 @@ class LiveStemBackend: ObservableObject {
                 nodes.append(channel.insertInputAdapter)
                 nodes.append(insertNode)
                 nodes.append(channel.insertOutputAdapter)
+                nodes.append(channel.insertDryAdapter)
             }
 
             for node in nodes where node.engine !== engine {
@@ -2010,6 +2068,9 @@ class LiveStemBackend: ObservableObject {
             }
             if channel.insertOutputAdapter.engine === engine {
                 engine.disconnectNodeOutput(channel.insertOutputAdapter)
+            }
+            if channel.insertDryAdapter.engine === engine {
+                engine.disconnectNodeOutput(channel.insertDryAdapter)
             }
             engine.disconnectNodeOutput(channel.faderMixerNode)
             engine.disconnectNodeOutput(channel.aux1SendNode)
@@ -3580,6 +3641,7 @@ class LiveStemBackend: ObservableObject {
             nodes.append(channel.insertInputAdapter)
             nodes.append(insertNode)
             nodes.append(channel.insertOutputAdapter)
+            nodes.append(channel.insertDryAdapter)
         }
 
         guard nodes.allSatisfy({ $0.engine === engine }) else {
@@ -3627,7 +3689,9 @@ class LiveStemBackend: ObservableObject {
             guard muteOutputs.contains(where: { $0.node === channel.insertInputAdapter }),
                   engine.outputConnectionPoints(for: channel.insertInputAdapter, outputBus: 0).contains(where: { $0.node === insertNode }),
                   engine.outputConnectionPoints(for: insertNode, outputBus: 0).contains(where: { $0.node === channel.insertOutputAdapter }),
-                  engine.outputConnectionPoints(for: channel.insertOutputAdapter, outputBus: 0).contains(where: { $0.node === channel.faderMixerNode }) else {
+                  engine.outputConnectionPoints(for: channel.insertOutputAdapter, outputBus: 0).contains(where: { $0.node === channel.faderMixerNode }),
+                  muteOutputs.contains(where: { $0.node === channel.insertDryAdapter }),
+                  engine.outputConnectionPoints(for: channel.insertDryAdapter, outputBus: 0).contains(where: { $0.node === channel.faderMixerNode }) else {
                 return false
             }
         } else {
