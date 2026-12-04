@@ -3847,7 +3847,34 @@ class LiveStemBackend: ObservableObject {
             searchURL.deleteLastPathComponent()
         }
 
-        return nil
+        // App installata (.app lanciata dal Finder): nessuna cartella StemPacks
+        // accanto all'eseguibile, quindi usa ~/Music/LiveStemPlayer/StemPacks.
+        // La crea solo se manca: non sposta, non copia e non tocca pack esistenti.
+        return Self.appDefaultStemPacksDirectory(createIfMissing: true)
+    }
+
+    /// Cartella StemPacks predefinita dell'app installata.
+    static func appDefaultStemPacksDirectory(createIfMissing: Bool) -> URL? {
+        let fm = FileManager.default
+        guard let musicURL = fm.urls(for: .musicDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let url = musicURL
+            .appendingPathComponent("LiveStemPlayer", isDirectory: true)
+            .appendingPathComponent("StemPacks", isDirectory: true)
+
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir) {
+            return isDir.boolValue ? url : nil
+        }
+        guard createIfMissing else { return nil }
+        do {
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        } catch {
+            print("[STEMPACKS] ERRORE creazione cartella predefinita \(url.path): \(error)")
+            return nil
+        }
     }
 
     private func resolveStemPacksDirectoryInfo() -> (url: URL?, path: String, isCustom: Bool, error: String?) {
