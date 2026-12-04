@@ -1206,6 +1206,24 @@ class LiveStemBackend: ObservableObject {
     )
 
     private let midiTemplate: UInt8 = 2
+
+    /// Ultima posizione nota di ogni knob/fader del Launch Control XL
+    /// (CC 13-20, 29-36, 49-56, 77-84 -> valore 0-127). Il controller non
+    /// permette di leggere le posizioni (nessun SysEx di dump): le conosciamo
+    /// solo quando un controllo viene mosso. Al caricamento di un pack in
+    /// Live-Set questi valori vengono riapplicati, cosi' filtro, AUX1, AUX2,
+    /// fader e J37 Time/Feedback (knob CH8) ripartono come le manopole.
+    private var controllerCCPositions: [UInt8: UInt8] = [:]
+    /// CC ricevuti davvero in questa sessione (gli altri vengono dalla
+    /// sessione precedente e sono solo una stima).
+    private var controllerCCConfirmedThisSession = Set<UInt8>()
+    private var controllerPositionsPersistWorkItem: DispatchWorkItem?
+    private static let controllerPositionsDefaultsKey = "LiveStemPlayer.launchControlCCPositions"
+    /// true = all'avvio usa le posizioni salvate alla chiusura precedente per i
+    /// controlli non ancora mossi (le manopole di solito restano dove sono).
+    private static let usePreviousSessionControllerPositions = true
+    /// Knob CH8: CC20 (riga 1) = J37 Feedback, CC36 (riga 2) = J37 Time.
+    private static let ch8J37ControllerCCs: [UInt8] = [20, 36]
     private var channelStateSubscriptions = Set<AnyCancellable>()
     private let pluginWindowManager = PluginGUIWindowManager()
 
@@ -1295,6 +1313,7 @@ class LiveStemBackend: ObservableObject {
             } else {
                 loadDefaultStartupPlugins()
             }
+            loadPersistedControllerPositions()
             setupMIDI()
             setupMeterTimer()
         }
@@ -6256,12 +6275,16 @@ class LiveStemBackend: ObservableObject {
     /// Vero se TUTTI i parametri salvati coincidono con i valori vivi del plugin.
     /// Costa solo qualche AudioUnitGetParameter (<1 ms), molto meno di un
     /// ripristino ClassInfo su plugin Waves.
-    private func liveParametersMatch(_ saved: [String: Float]?, on audioUnit: AVAudioUnit) -> Bool {
+    private func liveParametersMatch(
+        _ saved: [String: Float]?,
+        on audioUnit: AVAudioUnit,
+        ignoringKeys: Set<String> = []
+    ) -> Bool {
         guard let saved = saved, !saved.isEmpty,
               let live = captureParameterValues(for: audioUnit) else {
             return false
         }
-        for (key, savedValue) in saved {
+        for (key, savedValue) in saved where !ignoringKeys.contains(key) {
             guard let liveValue = live[key] else { return false }
             let tolerance = max(1e-4, abs(savedValue) * 1e-4)
             if abs(liveValue - savedValue) > tolerance {
@@ -7394,6 +7417,13 @@ class LiveStemBackend: ObservableObject {
                 }
                 self.isApplyingPackConfigurationState = false
 
+                // 1b. Live-Set: fader, filtro e mandate AUX = posizione delle
+                // manopole del Launch Control (J37 Time/Feedback dopo il
+                // ripristino del plugin, vedi sotto).
+                if activeModeAtStart == .liveSet {
+                    self.applyRememberedControllerPositions(includeCH8J37: false)
+                }
+
                 // 2. Risolvi e applica configurazione FX (Pre-Insert + Insert Pad per canale + Master + AUX1/2).
                 let fxStart = HostTimeClock.nowTicks()
                 let preInsertPlans: [ResolvedFXSlotPlan] = (0..<self.channels.count).map { i in
@@ -7533,6 +7563,11 @@ class LiveStemBackend: ObservableObject {
                         aux1Config: pack.metadata.aux1FX,
                         aux2Config: pack.metadata.aux2FX
                     )
+                    // Live-Set: il J37 ha appena ricevuto lo stato del pack;
+                    // Time e Feedback tornano alla posizione dei knob CH8.
+                    if activeModeAtStart == .liveSet {
+                        self.applyRememberedControllerPositions(includeCH8J37: true, onlyCH8J37: true)
+                    }
                 }
                 if pack.metadata.aux2FX == nil {
                     if let aux2Node = self.aux2CustomFXNode,
@@ -7666,7 +7701,11 @@ class LiveStemBackend: ObservableObject {
         _ = reapplySavedPluginStateIfMatching(masterConfig, to: masterFXNode)
         _ = reapplySavedPluginStateIfMatching(aux1Config, to: aux1CustomFXNode)
         if let aux2Node = aux2CustomFXNode,
-           liveParametersMatch(aux2Config?.parameterValues, on: aux2Node) {
+           liveParametersMatch(
+               aux2Config?.parameterValues,
+               on: aux2Node,
+               ignoringKeys: aux2ControllerOwnedParameterKeys()
+           ) {
             // Già allineato: evita un secondo ripristino (altri ~280 ms).
         } else if reapplySavedPluginStateIfMatching(aux2Config, to: aux2CustomFXNode) {
             syncChannel8KnobsFromAux2Parameters()
@@ -7896,7 +7935,11 @@ class LiveStemBackend: ObservableObject {
                 // thread. Se i parametri vivi coincidono già con quelli salvati
                 // (caso tipico cambiando pack) non c'è niente da fare.
                 if aux2CustomFXNode != nil,
-                   liveParametersMatch(parameterValues, on: target) {
+                   liveParametersMatch(
+                       parameterValues,
+                       on: target,
+                       ignoringKeys: aux2ControllerOwnedParameterKeys()
+                   ) {
                     aux2PluginError = nil
                     syncChannel8KnobsFromAux2Parameters()
                     break
@@ -8367,6 +8410,16 @@ class LiveStemBackend: ObservableObject {
                     value: msg.value,
                     arrivalTicks: msg.arrivalTicks
                 )
+            }
+
+            if !ccOrder.isEmpty {
+                for key in ccOrder {
+                    guard let val = ccValues[key] else { continue }
+                    let number = UInt8(key & 0xFF)
+                    controllerCCPositions[number] = val
+                    controllerCCConfirmedThisSession.insert(number)
+                }
+                schedulePersistControllerPositions()
             }
 
             for key in ccOrder {
@@ -9197,6 +9250,77 @@ class LiveStemBackend: ObservableObject {
         if execMs >= 8.0 {
             PerfLogger.shared.log(String(format: "[LAG AUX2] setValue Feedback=%.2f ms (val=%.1f)", execMs, knobValue))
         }
+    }
+
+    // MARK: - Posizioni Launch Control al caricamento pack
+
+    /// In Live-Set Time/Feedback del J37 appartengono ai knob CH8 (se la loro
+    /// posizione e' nota): non contano per decidere se ripristinare lo stato.
+    private func aux2ControllerOwnedParameterKeys() -> Set<String> {
+        guard operatingMode == .liveSet else { return [] }
+        var keys = Set<String>()
+        if controllerCCPositions[36] != nil, let p = aux2TimeParameter {
+            keys.insert(String(p.address))
+        }
+        if controllerCCPositions[20] != nil, let p = aux2FeedbackParameter {
+            keys.insert(String(p.address))
+        }
+        return keys
+    }
+
+    /// Riapplica l'ultima posizione nota di ogni knob/fader come se fosse
+    /// appena arrivata dal controller. I controlli mai mossi (e senza valore
+    /// della sessione precedente) restano come sono.
+    private func applyRememberedControllerPositions(
+        includeCH8J37: Bool,
+        onlyCH8J37: Bool = false
+    ) {
+        guard !controllerCCPositions.isEmpty else { return }
+        var applied: [String] = []
+        for number in controllerCCPositions.keys.sorted() {
+            let isJ37 = Self.ch8J37ControllerCCs.contains(number)
+            if isJ37 && !includeCH8J37 { continue }
+            if !isJ37 && onlyCH8J37 { continue }
+            guard let value = controllerCCPositions[number],
+                  isContinuousMIDICC(0xB0, number: number) else { continue }
+            dispatchMIDIMessage(type: 0xB0, number: number, value: value)
+            let mark = controllerCCConfirmedThisSession.contains(number) ? "" : "*"
+            applied.append("\(number)=\(value)\(mark)")
+        }
+        for channel in channels {
+            channel.flushPendingUIPublishIfNeeded()
+        }
+        if !applied.isEmpty {
+            print("[CONTROLLER] Posizioni riapplicate (\(onlyCH8J37 ? "J37" : "canali")): \(applied.joined(separator: " ")) (*=da sessione precedente)")
+        }
+    }
+
+    private func loadPersistedControllerPositions() {
+        guard Self.usePreviousSessionControllerPositions,
+              let stored = UserDefaults.standard.dictionary(forKey: Self.controllerPositionsDefaultsKey) else {
+            return
+        }
+        for (key, raw) in stored {
+            guard let number = UInt8(key),
+                  isContinuousMIDICC(0xB0, number: number),
+                  let intValue = raw as? Int,
+                  (0...127).contains(intValue) else { continue }
+            controllerCCPositions[number] = UInt8(intValue)
+        }
+    }
+
+    private func schedulePersistControllerPositions() {
+        controllerPositionsPersistWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            var dict: [String: Int] = [:]
+            for (number, value) in self.controllerCCPositions {
+                dict[String(number)] = Int(value)
+            }
+            UserDefaults.standard.set(dict, forKey: Self.controllerPositionsDefaultsKey)
+        }
+        controllerPositionsPersistWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: workItem)
     }
 
     // MARK: - MIDI Output e LED
