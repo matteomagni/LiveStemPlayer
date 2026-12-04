@@ -177,6 +177,28 @@ struct HeaderView: View {
                 .buttonStyle(PlainButtonStyle())
                 .disabled(backend.operatingMode == .liveSet)
             }
+
+            Rectangle()
+                .fill(Color.secondary.opacity(0.35))
+                .frame(width: 1, height: 14)
+                .padding(.horizontal, 3)
+
+            // BAR = barre animate, TXT = solo valore di picco + spia CLIP (piu' leggero).
+            ForEach(MeterDisplayStyle.allCases, id: \.self) { style in
+                Button(action: {
+                    self.backend.meterDisplayStyle = style
+                }) {
+                    Text(style.displayName)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(backend.meterDisplayStyle == style ? Color.white : Color.primary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(backend.meterDisplayStyle == style ? Color.blue.opacity(0.8) : Color.clear)
+                        .cornerRadius(4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainButtonStyle())
+            }
         }
         .padding(3)
         .background(Color.secondary.opacity(0.08))
@@ -493,6 +515,16 @@ enum StripStyle {
     static let errorText = Color(red: 1.0, green: 0.45, blue: 0.45)
     static let frozenText = Color(red: 0.45, green: 0.90, blue: 0.55)
     static let knobAccent = Color(red: 0.58, green: 0.38, blue: 0.90)
+
+    /// Un solo diametro per TUTTI i knob della strip (EQ, GAIN, FILTER, AUX).
+    /// Con la finestra minima ogni strip e' larga ~107 pt: 3 knob da 28 pt
+    /// per riga lasciano ~6-8 pt di aria tra uno e l'altro.
+    static let knobDiameter: CGFloat = 28.0
+    /// Altezze/raggi comuni dei pulsanti della strip.
+    static let smallButtonHeight: CGFloat = 20.0
+    static let buttonHeight: CGFloat = 24.0
+    static let buttonCorner: CGFloat = 4.0
+    static let clipRed = Color(red: 1.0, green: 0.18, blue: 0.16)
 }
 
 struct StripDivider: View {
@@ -624,6 +656,7 @@ struct ChannelStripHostRoot: View {
         ChannelStripContainerView(
             channel: channel,
             operatingMode: backend.operatingMode,
+            meterStyle: backend.meterDisplayStyle,
             backend: backend,
             returnSlot: returnSlot(for: channel.index),
             onChoosePreInsert: { self.onPick(.preInsert(self.channel.index)) },
@@ -672,6 +705,7 @@ struct MasterStripHostRoot: View {
             pluginError: backend.masterPluginError,
             leftMeter: backend.masterLeftMeter,
             rightMeter: backend.masterRightMeter,
+            meterStyle: backend.meterDisplayStyle,
             onChoose: { self.onPick(.master) },
             onOpenGUI: {
                 let forceGeneric = NSEvent.modifierFlags.contains(.option)
@@ -762,6 +796,7 @@ struct StripFXSlotView: View {
 struct ChannelStripContainerView: View {
     @ObservedObject var channel: AudioChannelStrip
     let operatingMode: MixerOperatingMode
+    let meterStyle: MeterDisplayStyle
     let backend: LiveStemBackend
     let returnSlot: ReturnSlotInfo?
     let onChoosePreInsert: () -> Void
@@ -778,7 +813,7 @@ struct ChannelStripContainerView: View {
             StripDivider()
             eqAndKnobsSection
             StripDivider()
-            ChannelFaderView(channel: channel)
+            ChannelFaderView(channel: channel, meterStyle: meterStyle)
             StripDivider()
             bottomSection
         }
@@ -957,12 +992,12 @@ struct ChannelStripContainerView: View {
                 self.backend.toggleChannelEQEnabled(at: self.channel.index)
             }) {
                 Text(channel.isEQEnabled ? "EQ ON" : "EQ OFF")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 9, weight: .bold))
                     .foregroundColor(channel.isEQEnabled ? Color.white : Color.white.opacity(0.75))
                     .frame(maxWidth: .infinity)
-                    .frame(height: 18)
+                    .frame(height: StripStyle.smallButtonHeight)
                     .background(channel.isEQEnabled ? Color.green : Color.white.opacity(0.14))
-                    .cornerRadius(3)
+                    .cornerRadius(StripStyle.buttonCorner)
                     .contentShape(Rectangle())
             }
             .buttonStyle(PlainButtonStyle())
@@ -971,16 +1006,16 @@ struct ChannelStripContainerView: View {
                 self.channel.resetStudioEQToDefaults()
             }) {
                 Text("0dB")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 9, weight: .bold))
                     .foregroundColor(Color.white.opacity(0.85))
-                    .frame(width: 34, height: 18)
+                    .frame(width: 34, height: StripStyle.smallButtonHeight)
                     .background(Color.white.opacity(0.14))
-                    .cornerRadius(3)
+                    .cornerRadius(StripStyle.buttonCorner)
                     .contentShape(Rectangle())
             }
             .buttonStyle(PlainButtonStyle())
         }
-        .frame(height: 18)
+        .frame(height: StripStyle.smallButtonHeight)
     }
 
     // MARK: Bottom
@@ -1002,7 +1037,7 @@ struct ChannelStripContainerView: View {
                 Text("AUX RETURN")
                     .font(.system(size: 8.5, weight: .medium))
                     .foregroundColor(StripStyle.dimText)
-                    .frame(height: 24)
+                    .frame(height: StripStyle.buttonHeight)
             }
 
             HStack(spacing: 4) {
@@ -1025,7 +1060,7 @@ struct ChannelStripContainerView: View {
                 .font(.system(size: 10, weight: .bold))
                 .foregroundColor(channel.isMuted ? Color.white.opacity(0.75) : Color.white)
                 .frame(maxWidth: .infinity)
-                .frame(height: 26)
+                .frame(height: StripStyle.buttonHeight)
                 .background(channel.isMuted ? Color.white.opacity(0.14) : Color.green)
                 .cornerRadius(4)
                 .contentShape(Rectangle())
@@ -1041,7 +1076,7 @@ struct ChannelStripContainerView: View {
                 .font(.system(size: 10, weight: .bold))
                 .foregroundColor(channel.isLooping ? Color.white : Color.white.opacity(0.75))
                 .frame(maxWidth: .infinity)
-                .frame(height: 26)
+                .frame(height: StripStyle.buttonHeight)
                 .background(channel.isLooping ? Color.purple : Color.white.opacity(0.14))
                 .cornerRadius(4)
                 .contentShape(Rectangle())
@@ -1059,6 +1094,7 @@ struct MasterStripView: View {
     let pluginError: String?
     let leftMeter: ChannelMeterModel
     let rightMeter: ChannelMeterModel
+    let meterStyle: MeterDisplayStyle
     let onChoose: () -> Void
     let onOpenGUI: () -> Void
 
@@ -1111,20 +1147,35 @@ struct MasterStripView: View {
         )
     }
 
+    @ViewBuilder
     private func metersContent(height: CGFloat) -> some View {
-        let barHeight = max(60.0, height - 34.0)
-        return HStack(alignment: .bottom, spacing: 4) {
-            meterColumn(label: "L", meter: leftMeter, barHeight: barHeight)
-            scaleColumn(barHeight: barHeight)
-            meterColumn(label: "R", meter: rightMeter, barHeight: barHeight)
+        if meterStyle == .bars {
+            HStack(alignment: .bottom, spacing: 4) {
+                meterColumn(label: "L", meter: leftMeter, barHeight: masterBarHeight(height))
+                scaleColumn(barHeight: masterBarHeight(height))
+                meterColumn(label: "R", meter: rightMeter, barHeight: masterBarHeight(height))
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: height, alignment: .bottom)
+        } else {
+            // Solo testo: L / R affiancati in alto, nessuna barra animata.
+            HStack(alignment: .top, spacing: 8) {
+                meterColumn(label: "L", meter: leftMeter, barHeight: nil)
+                meterColumn(label: "R", meter: rightMeter, barHeight: nil)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: height, alignment: .top)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: height, alignment: .bottom)
     }
 
-    private func meterColumn(label: String, meter: ChannelMeterModel, barHeight: CGFloat) -> some View {
+    private func masterBarHeight(_ height: CGFloat) -> CGFloat {
+        // readout (CLIP + valore) + spaziatura + etichetta L/R
+        return max(60.0, height - (ChannelMeterView.readoutHeight + 3.0 + 2.0 + 12.0 + 2.0))
+    }
+
+    private func meterColumn(label: String, meter: ChannelMeterModel, barHeight: CGFloat?) -> some View {
         VStack(spacing: 2) {
-            ChannelMeterView(meter: meter, barHeight: barHeight, barWidth: 20.0, peakWidth: 36.0)
+            ChannelMeterView(meter: meter, barHeight: barHeight, barWidth: 20.0, peakWidth: 40.0)
             Text(label)
                 .font(.system(size: 10, weight: .bold))
                 .foregroundColor(StripStyle.dimText)
@@ -1134,7 +1185,7 @@ struct MasterStripView: View {
 
     private func scaleColumn(barHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
-            Color.clear.frame(height: 18)
+            Color.clear.frame(height: ChannelMeterView.readoutHeight + 3.0)
             ZStack(alignment: .bottom) {
                 ForEach(scaleTicks, id: \.self) { db in
                     Text(db > 0 ? "+\(db)" : "\(db)")
@@ -1157,10 +1208,18 @@ struct StripKnobView: View {
     let valueText: String
     let capColor: Color
     var labelColor: Color = Color(white: 0.62)
-    var diameter: CGFloat = 32.0
+    var diameter: CGFloat = StripStyle.knobDiameter
     var isHighlighted: Bool = false
     var isDisabled: Bool = false
     let onReset: () -> Void
+
+    static let labelHeight: CGFloat = 10.0
+    static let valueHeight: CGFloat = 11.0
+    /// Altezza fissa di una cella knob (etichetta + knob + valore): tutte le
+    /// righe di knob, e le celle TYPE dell'EQ, hanno la stessa altezza.
+    static var cellHeight: CGFloat {
+        labelHeight + 1.0 + StripStyle.knobDiameter + 1.0 + valueHeight
+    }
 
     var body: some View {
         VStack(spacing: 1) {
@@ -1168,6 +1227,7 @@ struct StripKnobView: View {
                 .font(.system(size: 7.5, weight: .bold))
                 .foregroundColor(labelColor)
                 .lineLimit(1)
+                .frame(height: StripKnobView.labelHeight)
 
             knobFace
 
@@ -1175,9 +1235,10 @@ struct StripKnobView: View {
                 .font(.system(size: 8.5, weight: .bold))
                 .foregroundColor(isHighlighted ? Color.orange : Color.white)
                 .lineLimit(1)
-                .frame(height: 11)
+                .frame(height: StripKnobView.valueHeight)
         }
         .frame(maxWidth: .infinity)
+        .frame(height: StripKnobView.cellHeight)
         .contentShape(Rectangle())
         .overlay(
             KnobInputOverlay(
@@ -1191,8 +1252,8 @@ struct StripKnobView: View {
     }
 
     private var knobFace: some View {
-        let capDiameter = diameter - 6.0
-        let pointerHeight = diameter * 0.30
+        let capDiameter = diameter - 5.0
+        let pointerHeight = diameter * 0.32
         let pointerOffset = -((capDiameter / 2.0) - (pointerHeight / 2.0) - 1.0)
         let angle = -135.0 + max(0.0, min(1.0, normValue)) * 270.0
 
@@ -1226,7 +1287,7 @@ struct ChannelKnobsView: View {
     @ObservedObject var channel: AudioChannelStrip
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             SSL4000EQPanelView(channel: channel)
 
             HStack(spacing: 0) {
@@ -1245,6 +1306,7 @@ struct ChannelKnobsView: View {
                     text: String(format: "%.0f", channel.filterValue)
                 )
             }
+            .padding(.horizontal, 6)
 
             HStack(spacing: 0) {
                 linearKnob(
@@ -1262,6 +1324,7 @@ struct ChannelKnobsView: View {
                     text: String(format: "%.0f", channel.aux1Value)
                 )
             }
+            .padding(.horizontal, 6)
         }
     }
 
@@ -1284,7 +1347,6 @@ struct ChannelKnobsView: View {
             valueText: text,
             capColor: StripStyle.knobAccent,
             labelColor: Color(red: 0.75, green: 0.62, blue: 1.0),
-            diameter: 42.0,
             onReset: { value.wrappedValue = defaultValue }
         )
     }
@@ -1295,7 +1357,7 @@ struct ChannelKnobsView: View {
 struct SSL4000EQPanelView: View {
     @ObservedObject var channel: AudioChannelStrip
 
-    private let knobSize: CGFloat = 32.0
+    private let knobSize: CGFloat = StripStyle.knobDiameter
     private let hfColor = Color(red: 0.76, green: 0.16, blue: 0.18)
     private let hmfColor = Color(red: 0.14, green: 0.50, blue: 0.24)
     private let lmfColor = Color(red: 0.15, green: 0.44, blue: 0.78)
@@ -1306,7 +1368,7 @@ struct SSL4000EQPanelView: View {
     }
 
     var body: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 3) {
             hfRow
             panelDivider
             hmfRow
@@ -1434,6 +1496,7 @@ struct SSL4000EQPanelView: View {
             Text("TYPE")
                 .font(.system(size: 7.5, weight: .bold))
                 .foregroundColor(Color(white: 0.62))
+                .frame(height: StripKnobView.labelHeight)
 
             Spacer(minLength: 0)
 
@@ -1443,7 +1506,7 @@ struct SSL4000EQPanelView: View {
                 Text(isBell.wrappedValue ? "BELL" : "SHLF")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundColor(Color.black)
-                    .frame(width: 32, height: 22)
+                    .frame(width: 30, height: StripStyle.smallButtonHeight)
                     .background(
                         isBell.wrappedValue
                             ? Color(red: 0.96, green: 0.80, blue: 0.34)
@@ -1458,7 +1521,7 @@ struct SSL4000EQPanelView: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 53)
+        .frame(height: StripKnobView.cellHeight)
     }
 
     private static func formatKHzShort(_ hz: Double) -> String {
@@ -1488,6 +1551,7 @@ struct SSL4000EQPanelView: View {
 
 struct ChannelFaderView: View {
     @ObservedObject var channel: AudioChannelStrip
+    let meterStyle: MeterDisplayStyle
     private let capHeight: CGFloat = 18.0
 
     var body: some View {
@@ -1500,7 +1564,7 @@ struct ChannelFaderView: View {
     private func faderContent(height: CGFloat) -> some View {
         let sliderHeight = max(44.0, height - 20.0)
 
-        return HStack(alignment: .bottom, spacing: 10) {
+        return HStack(alignment: meterStyle == .bars ? .bottom : .top, spacing: 8) {
             VStack(spacing: 3) {
                 Text("\(Int(channel.faderVolume * 100))%")
                     .font(.system(size: 9.5, weight: .bold))
@@ -1512,13 +1576,15 @@ struct ChannelFaderView: View {
 
             ChannelMeterView(
                 meter: channel.meterModel,
-                barHeight: sliderHeight - 3.0,
+                barHeight: meterStyle == .bars
+                    ? max(20.0, sliderHeight + 15.0 - ChannelMeterView.readoutHeight - 3.0)
+                    : nil,
                 barWidth: 14.0,
                 peakWidth: 40.0
             )
         }
         .frame(maxWidth: .infinity)
-        .frame(height: height, alignment: .bottom)
+        .frame(height: height, alignment: meterStyle == .bars ? .bottom : .top)
     }
 
     private func faderTrack(sliderHeight: CGFloat) -> some View {
@@ -1555,34 +1621,23 @@ struct ChannelFaderView: View {
 
 struct ChannelMeterView: View {
     @ObservedObject var meter: ChannelMeterModel
-    var barHeight: CGFloat = 128.0
+    /// nil = nessuna barra (stile TXT): solo spia CLIP + valore di picco.
+    var barHeight: CGFloat? = 128.0
     var barWidth: CGFloat = 10.0
     var peakWidth: CGFloat = 46.0
 
     private let minDB: Float = -48.0
     private let maxDB: Float = 6.0
 
+    /// Altezza del blocco spia CLIP + valore sopra la barra.
+    static let readoutHeight: CGFloat = 8.0 + 3.0 + 15.0
+
     private var fillHeight: CGFloat {
+        let barHeight = self.barHeight ?? 0.0
         guard meter.levelDB > minDB + 0.1 else { return 0.0 }
         let clamped = max(minDB, min(maxDB, meter.levelDB))
         let norm = CGFloat((clamped - minDB) / (maxDB - minDB))
         return max(2.0, norm * barHeight)
-    }
-
-    private var greenThreshold: CGFloat {
-        barHeight * (47.0 / 54.0)
-    }
-
-    private var yellowSpan: CGFloat {
-        barHeight * (1.9 / 54.0)
-    }
-
-    private var redSpan: CGFloat {
-        max(0, barHeight - greenThreshold - yellowSpan)
-    }
-
-    private var zeroDBOffset: CGFloat {
-        -(barHeight * (48.0 / 54.0))
     }
 
     private var formattedPeakText: String {
@@ -1599,10 +1654,10 @@ struct ChannelMeterView: View {
     }
 
     private var peakTextColor: Color {
-        if meter.peak2sDB > 0.3 {
-            return .red
+        if meter.peak2sDB >= 0.0 {
+            return StripStyle.clipRed
         }
-        if meter.peak2sDB >= -0.5 {
+        if meter.peak2sDB >= -6.0 {
             return .yellow
         }
         if meter.peak2sDB > -59.5 {
@@ -1613,6 +1668,29 @@ struct ChannelMeterView: View {
 
     var body: some View {
         VStack(spacing: 3) {
+            readout
+            if barHeight != nil {
+                bar(height: barHeight ?? 0.0)
+            }
+        }
+    }
+
+    /// Spia CLIP (rossa se >= 0 dBFS negli ultimi 2 s) + picco tenuto 2 s.
+    private var readout: some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(meter.isClipping ? StripStyle.clipRed : Color(red: 0.30, green: 0.06, blue: 0.06))
+                    .frame(width: 8, height: 8)
+                    .overlay(
+                        Circle().stroke(Color.black.opacity(0.6), lineWidth: 0.5)
+                    )
+                Text("CLIP")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundColor(meter.isClipping ? StripStyle.clipRed : StripStyle.dimText)
+            }
+            .frame(height: 8)
+
             Text(formattedPeakText)
                 .font(.system(size: 9, weight: .bold))
                 .foregroundColor(peakTextColor)
@@ -1624,29 +1702,38 @@ struct ChannelMeterView: View {
                     RoundedRectangle(cornerRadius: 3)
                         .stroke(peakTextColor.opacity(0.45), lineWidth: 0.8)
                 )
+        }
+        .frame(height: ChannelMeterView.readoutHeight)
+    }
 
-            ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.black.opacity(0.8))
-                    .frame(width: barWidth, height: barHeight)
+    private func bar(height barHeight: CGFloat) -> some View {
+        let greenThreshold = barHeight * (47.0 / 54.0)
+        let yellowSpan = barHeight * (1.9 / 54.0)
+        let redSpan = max(0, barHeight - greenThreshold - yellowSpan)
+        let zeroDBOffset = -(barHeight * (48.0 / 54.0))
+        let fill = fillHeight
 
-                // Segmenti a dimensione fissa, riempiti con scaleEffect:
-                // il livello cambia solo il rendering, mai il layout.
-                // (niente .mask: su macOS 10.15 dentro NSHostingView annidati crasha)
-                VStack(spacing: 0) {
-                    meterSegment(.red, span: redSpan, filled: fillHeight - (greenThreshold + yellowSpan))
-                    meterSegment(.yellow, span: yellowSpan, filled: fillHeight - greenThreshold)
-                    meterSegment(.green, span: greenThreshold, filled: fillHeight)
-                }
+        return ZStack(alignment: .bottom) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(Color.black.opacity(0.8))
                 .frame(width: barWidth, height: barHeight)
 
-                Rectangle()
-                    .fill(Color.white.opacity(0.6))
-                    .frame(width: barWidth + 4, height: 1)
-                    .offset(y: zeroDBOffset)
+            // Segmenti a dimensione fissa, riempiti con scaleEffect:
+            // il livello cambia solo il rendering, mai il layout.
+            // (niente .mask: su macOS 10.15 dentro NSHostingView annidati crasha)
+            VStack(spacing: 0) {
+                meterSegment(.red, span: redSpan, filled: fill - (greenThreshold + yellowSpan))
+                meterSegment(.yellow, span: yellowSpan, filled: fill - greenThreshold)
+                meterSegment(.green, span: greenThreshold, filled: fill)
             }
-            .frame(width: barWidth + 4, height: barHeight)
+            .frame(width: barWidth, height: barHeight)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.6))
+                .frame(width: barWidth + 4, height: 1)
+                .offset(y: zeroDBOffset)
         }
+        .frame(width: barWidth + 4, height: barHeight)
     }
 }
 
@@ -1698,7 +1785,7 @@ struct ChannelTrackShiftView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 6)
-            .frame(height: 24)
+            .frame(height: StripStyle.buttonHeight)
             .background(shiftBeats == 0 ? Color.white.opacity(0.08) : Color.orange.opacity(0.20))
             .cornerRadius(4)
             .contentShape(Rectangle())

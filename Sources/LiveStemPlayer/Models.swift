@@ -291,3 +291,15 @@ struct FrozenChannelSignature: Codable, Equatable {
 struct FrozenPackManifest: Codable {
     var channels: [FrozenChannelSignature]
 }
+/// Come mostrare i livelli nelle strip: barre animate oppure solo testo + spia CLIP.
+enum MeterDisplayStyle: String, CaseIterable {
+    case bars
+    case text
+
+    var displayName: String {
+        switch self {
+        case .bars: return "BAR"
+        case .text: return "TXT"
+        }
+    }
+}

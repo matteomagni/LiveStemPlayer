@@ -965,6 +965,19 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
+    private static let meterDisplayStyleDefaultsKey = "LiveStemPlayer.meterDisplayStyle"
+    /// Barre animate (BAR) o solo testo + spia CLIP (TXT), ricordato tra un avvio e l'altro.
+    /// In TXT le barre non esistono nella UI e il livello non viene pubblicato.
+    @Published var meterDisplayStyle: MeterDisplayStyle = MeterDisplayStyle(
+        rawValue: UserDefaults.standard.string(forKey: "LiveStemPlayer.meterDisplayStyle") ?? ""
+    ) ?? .bars {
+        didSet {
+            guard meterDisplayStyle != oldValue else { return }
+            UserDefaults.standard.set(meterDisplayStyle.rawValue, forKey: Self.meterDisplayStyleDefaultsKey)
+            MeterPeakAccumulator.publishesBarLevel = (meterDisplayStyle == .bars)
+        }
+    }
+
     /// In Live-Set i meter di canale sono bloccati su PRE; in Prepare vale
     /// la scelta PRE/POST dell'utente (che resta salvata).
     var effectiveMeterTapPoint: MeterTapPoint {
@@ -1266,6 +1279,9 @@ class LiveStemBackend: ObservableObject {
     )
 
     init() {
+        MeterPeakAccumulator.publishesBarLevel = (MeterDisplayStyle(
+            rawValue: UserDefaults.standard.string(forKey: Self.meterDisplayStyleDefaultsKey) ?? ""
+        ) ?? .bars) == .bars
         self.masterLeftMeter = masterLeftMeterAccumulator.model
         self.masterRightMeter = masterRightMeterAccumulator.model
 
