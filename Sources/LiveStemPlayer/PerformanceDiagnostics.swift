@@ -103,6 +103,44 @@ final class AtomicInt32Box {
     }
 }
 
+// MARK: - Diagnostics Switch (Debug vs Release)
+
+/// Interruttore unico della diagnostica (watchdog LAG MAIN, LAG TIMER/MIDI/AUX2,
+/// GLITCH COREAUDIO/FEEDBACK/tap, log di stato come MIDI IN o STARTUP FX).
+/// - Debug: sempre attiva, come prima.
+/// - Release: spenta, nessun thread watchdog, nessun listener CoreAudio di
+///   diagnostica, nessun file di log e nessuna stringa formattata.
+///   Si riaccende per una sessione lanciando l'app con LSP_DIAGNOSTICS=1.
+/// Gli errori e gli avvisi (righe con ERROR/ERRORE/WARN/UNSUPPORTED) vengono
+/// stampati sempre, anche in Release.
+enum Diagnostics {
+    #if DEBUG
+    static let isEnabled = true
+    #else
+    static let isEnabled = ProcessInfo.processInfo.environment["LSP_DIAGNOSTICS"] == "1"
+    #endif
+
+    private static let alwaysPrintedMarkers = ["ERROR", "ERRORE", "WARN", "UNSUPPORTED"]
+
+    @inline(__always)
+    static func shouldPrint(_ items: [Any]) -> Bool {
+        if isEnabled { return true }
+        guard let first = items.first else { return false }
+        let text = (first as? String) ?? String(describing: first)
+        let header = text.prefix(64)
+        return alwaysPrintedMarkers.contains { header.contains($0) }
+    }
+}
+
+/// Sostituisce `Swift.print` dentro questo modulo: in Debug stampa tutto come
+/// prima; in Release lascia passare solo errori e avvisi, cosi' i log di stato
+/// (MIDI IN, FX ON/OFF, AUDIO DEBUG, STARTUP FX, ...) non scrivono su stdout.
+func print(_ items: Any..., separator: String = " ", terminator: String = "\n") {
+    guard Diagnostics.shouldPrint(items) else { return }
+    let line = items.map { ($0 as? String) ?? String(describing: $0) }.joined(separator: separator)
+    Swift.print(line, terminator: terminator)
+}
+
 // MARK: - Diagnostics Logger + Active Context
 
 final class PerfLogger {
@@ -118,6 +156,12 @@ final class PerfLogger {
     private var logFileHandle: FileHandle?
 
     private init() {
+        guard Diagnostics.isEnabled else {
+            // Release: nessun file di log, nessuna riga di init.
+            self.logFileURL = nil
+            return
+        }
+
         let fm = FileManager.default
         let resolvedURL: URL?
         if let logsDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first?
@@ -201,11 +245,14 @@ final class PerfLogger {
         return nil
     }
 
-    func log(_ message: String) {
-        let line = "[\(Self.formattedTimestamp())] \(message)"
+    /// `@autoclosure`: in Release il messaggio (String(format:), contesto, ...)
+    /// non viene nemmeno costruito.
+    func log(_ message: @autoclosure () -> String) {
+        guard Diagnostics.isEnabled else { return }
+        let line = "[\(Self.formattedTimestamp())] \(message())"
 
         writeQueue.async { [weak self] in
-            print(line)
+            Swift.print(line)
 
             guard let self = self,
                   let data = (line + "\n").data(using: .utf8),
@@ -314,6 +361,7 @@ final class MainThreadWatchdog {
 
     func start() {
         stop()
+        guard Diagnostics.isEnabled else { return }
 
         let source = DispatchSource.makeTimerSource(queue: queue)
         source.schedule(
@@ -408,6 +456,7 @@ final class CoreAudioGlitchMonitor {
     private var lastOverloadLogTicks: UInt64 = 0
 
     func start() {
+        guard Diagnostics.isEnabled else { return }
         installDefaultOutputDeviceListener()
         attachToCurrentDefaultOutputDevice(logSummary: true)
     }
@@ -709,6 +758,7 @@ final class AudioTapGlitchTracker {
         sampleRate: Double,
         when: AVAudioTime
     ) {
+        guard Diagnostics.isEnabled else { return }
         let gen = timingGeneration.load()
         if gen != tapSeenGeneration {
             tapSeenGeneration = gen
@@ -757,6 +807,7 @@ final class AudioTapGlitchTracker {
     }
 
     func flushAndLogIfNeeded(nowTicks: UInt64 = HostTimeClock.nowTicks()) {
+        guard Diagnostics.isEnabled else { return }
         let sinceLastMs = lastReportTicks == 0 ? 1000.0 : HostTimeClock.milliseconds(from: lastReportTicks, to: nowTicks)
         guard sinceLastMs >= 450.0 else { return }
 

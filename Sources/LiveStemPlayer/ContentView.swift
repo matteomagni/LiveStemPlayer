@@ -493,6 +493,15 @@ enum StripStyle {
     static let errorText = Color(red: 1.0, green: 0.45, blue: 0.45)
     static let frozenText = Color(red: 0.45, green: 0.90, blue: 0.55)
     static let knobAccent = Color(red: 0.58, green: 0.38, blue: 0.90)
+
+    /// Un solo diametro per TUTTI i knob della strip (EQ, GAIN, FILTER, AUX).
+    /// Con la finestra minima ogni strip e' larga ~107 pt: 3 knob da 28 pt
+    /// per riga lasciano ~6-8 pt di aria tra uno e l'altro.
+    static let knobDiameter: CGFloat = 28.0
+    /// Altezze/raggi comuni dei pulsanti della strip.
+    static let smallButtonHeight: CGFloat = 20.0
+    static let buttonHeight: CGFloat = 24.0
+    static let buttonCorner: CGFloat = 4.0
 }
 
 struct StripDivider: View {
@@ -946,6 +955,8 @@ struct ChannelStripContainerView: View {
 
     private var eqAndKnobsSection: some View {
         VStack(spacing: 3) {
+            // GAIN in cima, sopra EQ e tutti gli altri knob.
+            ChannelGainKnobView(channel: channel)
             eqControlBar
             ChannelKnobsView(channel: channel)
         }
@@ -957,12 +968,12 @@ struct ChannelStripContainerView: View {
                 self.backend.toggleChannelEQEnabled(at: self.channel.index)
             }) {
                 Text(channel.isEQEnabled ? "EQ ON" : "EQ OFF")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 9, weight: .bold))
                     .foregroundColor(channel.isEQEnabled ? Color.white : Color.white.opacity(0.75))
                     .frame(maxWidth: .infinity)
-                    .frame(height: 18)
+                    .frame(height: StripStyle.smallButtonHeight)
                     .background(channel.isEQEnabled ? Color.green : Color.white.opacity(0.14))
-                    .cornerRadius(3)
+                    .cornerRadius(StripStyle.buttonCorner)
                     .contentShape(Rectangle())
             }
             .buttonStyle(PlainButtonStyle())
@@ -971,16 +982,16 @@ struct ChannelStripContainerView: View {
                 self.channel.resetStudioEQToDefaults()
             }) {
                 Text("0dB")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 9, weight: .bold))
                     .foregroundColor(Color.white.opacity(0.85))
-                    .frame(width: 34, height: 18)
+                    .frame(width: 34, height: StripStyle.smallButtonHeight)
                     .background(Color.white.opacity(0.14))
-                    .cornerRadius(3)
+                    .cornerRadius(StripStyle.buttonCorner)
                     .contentShape(Rectangle())
             }
             .buttonStyle(PlainButtonStyle())
         }
-        .frame(height: 18)
+        .frame(height: StripStyle.smallButtonHeight)
     }
 
     // MARK: Bottom
@@ -1002,7 +1013,7 @@ struct ChannelStripContainerView: View {
                 Text("AUX RETURN")
                     .font(.system(size: 8.5, weight: .medium))
                     .foregroundColor(StripStyle.dimText)
-                    .frame(height: 24)
+                    .frame(height: StripStyle.buttonHeight)
             }
 
             HStack(spacing: 4) {
@@ -1025,7 +1036,7 @@ struct ChannelStripContainerView: View {
                 .font(.system(size: 10, weight: .bold))
                 .foregroundColor(channel.isMuted ? Color.white.opacity(0.75) : Color.white)
                 .frame(maxWidth: .infinity)
-                .frame(height: 26)
+                .frame(height: StripStyle.buttonHeight)
                 .background(channel.isMuted ? Color.white.opacity(0.14) : Color.green)
                 .cornerRadius(4)
                 .contentShape(Rectangle())
@@ -1041,7 +1052,7 @@ struct ChannelStripContainerView: View {
                 .font(.system(size: 10, weight: .bold))
                 .foregroundColor(channel.isLooping ? Color.white : Color.white.opacity(0.75))
                 .frame(maxWidth: .infinity)
-                .frame(height: 26)
+                .frame(height: StripStyle.buttonHeight)
                 .background(channel.isLooping ? Color.purple : Color.white.opacity(0.14))
                 .cornerRadius(4)
                 .contentShape(Rectangle())
@@ -1157,10 +1168,18 @@ struct StripKnobView: View {
     let valueText: String
     let capColor: Color
     var labelColor: Color = Color(white: 0.62)
-    var diameter: CGFloat = 32.0
+    var diameter: CGFloat = StripStyle.knobDiameter
     var isHighlighted: Bool = false
     var isDisabled: Bool = false
     let onReset: () -> Void
+
+    static let labelHeight: CGFloat = 10.0
+    static let valueHeight: CGFloat = 11.0
+    /// Altezza fissa di una cella knob (etichetta + knob + valore): tutte le
+    /// righe di knob, e le celle TYPE dell'EQ, hanno la stessa altezza.
+    static var cellHeight: CGFloat {
+        labelHeight + 1.0 + StripStyle.knobDiameter + 1.0 + valueHeight
+    }
 
     var body: some View {
         VStack(spacing: 1) {
@@ -1168,6 +1187,7 @@ struct StripKnobView: View {
                 .font(.system(size: 7.5, weight: .bold))
                 .foregroundColor(labelColor)
                 .lineLimit(1)
+                .frame(height: StripKnobView.labelHeight)
 
             knobFace
 
@@ -1175,9 +1195,10 @@ struct StripKnobView: View {
                 .font(.system(size: 8.5, weight: .bold))
                 .foregroundColor(isHighlighted ? Color.orange : Color.white)
                 .lineLimit(1)
-                .frame(height: 11)
+                .frame(height: StripKnobView.valueHeight)
         }
         .frame(maxWidth: .infinity)
+        .frame(height: StripKnobView.cellHeight)
         .contentShape(Rectangle())
         .overlay(
             KnobInputOverlay(
@@ -1191,8 +1212,8 @@ struct StripKnobView: View {
     }
 
     private var knobFace: some View {
-        let capDiameter = diameter - 6.0
-        let pointerHeight = diameter * 0.30
+        let capDiameter = diameter - 5.0
+        let pointerHeight = diameter * 0.32
         let pointerOffset = -((capDiameter / 2.0) - (pointerHeight / 2.0) - 1.0)
         let angle = -135.0 + max(0.0, min(1.0, normValue)) * 270.0
 
@@ -1222,39 +1243,51 @@ struct StripKnobView: View {
 
 // MARK: - Gain / Filter / Aux knobs
 
+struct ChannelGainKnobView: View {
+    @ObservedObject var channel: AudioChannelStrip
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            // Larghezza di una colonna della griglia EQ: l'area di trascinamento
+            // resta sul knob e non occupa tutta la riga.
+            StripLinearKnob.make(
+                label: "GAIN",
+                value: $channel.gainValue,
+                range: -12.0...12.0,
+                defaultValue: 0.0,
+                text: KnobFormat.signed(channel.gainValue)
+            )
+            .frame(width: 44)
+            Spacer(minLength: 0)
+        }
+    }
+}
+
 struct ChannelKnobsView: View {
     @ObservedObject var channel: AudioChannelStrip
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             SSL4000EQPanelView(channel: channel)
 
+            // FILTER + mandate sulla stessa griglia a 3 colonne dell'EQ.
             HStack(spacing: 0) {
-                linearKnob(
-                    label: "GAIN",
-                    value: $channel.gainValue,
-                    range: -12.0...12.0,
-                    defaultValue: 0.0,
-                    text: KnobFormat.signed(channel.gainValue)
-                )
-                linearKnob(
+                StripLinearKnob.make(
                     label: "FILTER",
                     value: $channel.filterValue,
                     range: 0.0...100.0,
                     defaultValue: 50.0,
                     text: String(format: "%.0f", channel.filterValue)
                 )
-            }
-
-            HStack(spacing: 0) {
-                linearKnob(
+                StripLinearKnob.make(
                     label: channel.index == 7 ? "J37 FBK" : "AUX 2",
                     value: $channel.aux2Value,
                     range: 0.0...100.0,
                     defaultValue: 0.0,
                     text: String(format: "%.0f", channel.aux2Value)
                 )
-                linearKnob(
+                StripLinearKnob.make(
                     label: channel.index == 7 ? "J37 TIME" : "AUX 1",
                     value: $channel.aux1Value,
                     range: channel.index == 7 ? 0.0...1000.0 : 0.0...100.0,
@@ -1262,10 +1295,13 @@ struct ChannelKnobsView: View {
                     text: String(format: "%.0f", channel.aux1Value)
                 )
             }
+            .padding(.horizontal, 2)
         }
     }
+}
 
-    private func linearKnob(
+enum StripLinearKnob {
+    static func make(
         label: String,
         value: Binding<Double>,
         range: ClosedRange<Double>,
@@ -1284,7 +1320,6 @@ struct ChannelKnobsView: View {
             valueText: text,
             capColor: StripStyle.knobAccent,
             labelColor: Color(red: 0.75, green: 0.62, blue: 1.0),
-            diameter: 42.0,
             onReset: { value.wrappedValue = defaultValue }
         )
     }
@@ -1295,7 +1330,7 @@ struct ChannelKnobsView: View {
 struct SSL4000EQPanelView: View {
     @ObservedObject var channel: AudioChannelStrip
 
-    private let knobSize: CGFloat = 32.0
+    private let knobSize: CGFloat = StripStyle.knobDiameter
     private let hfColor = Color(red: 0.76, green: 0.16, blue: 0.18)
     private let hmfColor = Color(red: 0.14, green: 0.50, blue: 0.24)
     private let lmfColor = Color(red: 0.15, green: 0.44, blue: 0.78)
@@ -1306,7 +1341,7 @@ struct SSL4000EQPanelView: View {
     }
 
     var body: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 3) {
             hfRow
             panelDivider
             hmfRow
@@ -1434,6 +1469,7 @@ struct SSL4000EQPanelView: View {
             Text("TYPE")
                 .font(.system(size: 7.5, weight: .bold))
                 .foregroundColor(Color(white: 0.62))
+                .frame(height: StripKnobView.labelHeight)
 
             Spacer(minLength: 0)
 
@@ -1443,7 +1479,7 @@ struct SSL4000EQPanelView: View {
                 Text(isBell.wrappedValue ? "BELL" : "SHLF")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundColor(Color.black)
-                    .frame(width: 32, height: 22)
+                    .frame(width: 30, height: StripStyle.smallButtonHeight)
                     .background(
                         isBell.wrappedValue
                             ? Color(red: 0.96, green: 0.80, blue: 0.34)
@@ -1458,7 +1494,7 @@ struct SSL4000EQPanelView: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 53)
+        .frame(height: StripKnobView.cellHeight)
     }
 
     private static func formatKHzShort(_ hz: Double) -> String {
@@ -1698,7 +1734,7 @@ struct ChannelTrackShiftView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 6)
-            .frame(height: 24)
+            .frame(height: StripStyle.buttonHeight)
             .background(shiftBeats == 0 ? Color.white.opacity(0.08) : Color.orange.opacity(0.20))
             .cornerRadius(4)
             .contentShape(Rectangle())

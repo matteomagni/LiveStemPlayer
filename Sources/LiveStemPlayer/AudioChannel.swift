@@ -94,18 +94,20 @@ final class MeterPeakAccumulator {
             }
         }
 
+        // Soglie larghe = meno publish SwiftUI (le barre possono essere
+        // meno fluide, il main thread resta piu' libero).
         let levelChanged =
-            abs(model.levelDB - smoothedDB) >= 0.25 ||
+            abs(model.levelDB - smoothedDB) >= 0.5 ||
             (smoothedDB == -60.0 && model.levelDB != -60.0)
-        let peakChanged =
-            abs(model.peak2sDB - max2s) >= 0.15 ||
-            (max2s == -60.0 && model.peak2sDB != -60.0)
+        // Il testo del picco cambia a passi di 0.5 dB: leggibile e con pochi publish.
+        let quantizedPeak: Float = max2s <= -59.5 ? -60.0 : (max2s * 2.0).rounded() / 2.0
+        let peakChanged = model.peak2sDB != quantizedPeak
 
         if levelChanged {
             model.levelDB = smoothedDB
         }
         if peakChanged {
-            model.peak2sDB = max2s
+            model.peak2sDB = quantizedPeak
         }
     }
 }
@@ -131,6 +133,9 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     // Mandate indipendenti, Insert Pad FX seriale e fader post-mute
     let insertInputAdapter = AVAudioMixerNode()
     let insertOutputAdapter = AVAudioMixerNode()
+    /// Percorso dry parallelo all'Insert Pad: ON/OFF del PAD e' un crossfade
+    /// dry/wet fra questi due mixer, il plugin non viene mai bypassato.
+    let insertDryAdapter = AVAudioMixerNode()
     var insertFXNode: AVAudioUnit?
     var insertInputFormat: AVAudioFormat?
     var insertOutputFormat: AVAudioFormat?
@@ -252,9 +257,43 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     }
 
     // INSERT FX seriale sul Pad in basso (post-mute, pre-fader e pre-AUX, NON freezato)
+    // ON/OFF = crossfade dry/wet di ~25 ms. NON usa shouldBypassEffect: sui
+    // plugin AUv2 (Waves ecc.) il cambio di bypass puo' bloccare il render
+    // thread di tutto l'engine per 100-200 ms (audio fermo su tutti i canali).
     @Published var isInsertActive: Bool = false {
         didSet {
-            applyBypassOffMain(insertFXNode, bypass: !isInsertActive, slot: "PAD")
+            guard oldValue != isInsertActive else { return }
+            let generation = crossfadeInsert(toWet: isInsertActive)
+            if usesHardInsertBypass {
+                // Prepare: bypass vero per risparmiare CPU (qualche lag accettato).
+                // ON: il plugin riparte subito, il crossfade fa entrare il wet.
+                // OFF: bypass solo a crossfade finito, se nel frattempo nulla e' cambiato.
+                applyBypassOffMain(
+                    insertFXNode,
+                    bypass: !isInsertActive,
+                    slot: "PAD",
+                    delayMilliseconds: isInsertActive ? 0 : 40,
+                    onlyIfInsertFadeGeneration: isInsertActive ? nil : generation
+                )
+            }
+            if meterTapPoint == .post, isMeterTapInstalled {
+                removeMeterTap()
+                installMeterTap()
+            }
+        }
+    }
+
+    /// true in Prepare: il PAD su OFF mette davvero il plugin in bypass (meno CPU).
+    /// false in Live-Set: il plugin non va mai in bypass (shouldBypassEffect sui
+    /// plugin Waves blocca il render di tutto l'engine), ON/OFF e' solo crossfade.
+    var usesHardInsertBypass: Bool = true {
+        didSet {
+            guard oldValue != usesHardInsertBypass else { return }
+            applyBypassOffMain(
+                insertFXNode,
+                bypass: usesHardInsertBypass && !isInsertActive,
+                slot: "PAD"
+            )
         }
     }
 
@@ -473,12 +512,62 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         filterValue <= 0.5 || filterValue >= 99.5
     }
 
-    private func updateMuteGateVolume() {
+    private func updateMuteGateVolume(ramped: Bool = true) {
         let targetVolume: Float = (isMuted || isFilterClosed) ? 0.0 : 1.0
         guard appliedMuteGateVolume != targetVolume else { return }
+        let startVolume = appliedMuteGateVolume < 0 ? targetVolume : muteGateMixer.outputVolume
         appliedMuteGateVolume = targetVolume
-        muteGateMixer.outputVolume = targetVolume
+        if ramped {
+            rampMuteGateVolume(from: startVolume, to: targetVolume)
+        } else {
+            bumpMuteRampGeneration()
+            muteGateMixer.outputVolume = targetVolume
+        }
     }
+
+    // Mute senza salto di volume: un passaggio 1 -> 0 istantaneo fa un click,
+    // che il delay/feedback di AUX2 ripete e rende ben udibile. Il volume
+    // scende/sale in ~25 ms a piccoli passi, su una coda in background
+    // (niente lavoro sul main thread). Un nuovo mute annulla la rampa in corso.
+    private static let muteRampQueue = DispatchQueue(
+        label: "com.livestemplayer.muteramp",
+        qos: .userInteractive
+    )
+    private var muteGateRampGeneration: UInt64 = 0
+
+    private func rampMuteGateVolume(from start: Float, to target: Float) {
+        let generation = bumpMuteRampGeneration()
+        let mixer = muteGateMixer
+        let steps = 8
+        let stepMicroseconds = 3_000 // 8 x 3 ms ~ 24 ms
+        let generationBox = MuteRampGenerationBox(owner: self)
+
+        for step in 1...steps {
+            let t = Float(step) / Float(steps)
+            // Curva "equal power"-ish per un fade più morbido.
+            let shaped = target > start ? t * t : 1.0 - (1.0 - t) * (1.0 - t)
+            let value = start + (target - start) * shaped
+            Self.muteRampQueue.asyncAfter(deadline: .now() + .microseconds(stepMicroseconds * step)) {
+                guard generationBox.currentGeneration() == generation else { return }
+                mixer.outputVolume = (step == steps) ? target : value
+            }
+        }
+    }
+
+    @discardableResult
+    private func bumpMuteRampGeneration() -> UInt64 {
+        muteRampLock.lock()
+        defer { muteRampLock.unlock() }
+        muteGateRampGeneration &+= 1
+        return muteGateRampGeneration
+    }
+
+    fileprivate func currentMuteRampGeneration() -> UInt64 {
+        muteRampLock.lock()
+        defer { muteRampLock.unlock() }
+        return muteGateRampGeneration
+    }
+    private let muteRampLock = NSLock()
 
     private func updateOutputVolume() {
         player.volume = 1.0
@@ -489,8 +578,67 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         preInsertFXNode?.auAudioUnit.shouldBypassEffect = !isPreInsertActive
     }
 
+    /// Imposta subito (senza rampa) i volumi dry/wet dell'Insert Pad.
+    /// Bypass vero del plugin solo in Prepare con il PAD su OFF.
     func applyInsertBypassState() {
-        insertFXNode?.auAudioUnit.shouldBypassEffect = !isInsertActive
+        bumpInsertFadeGeneration()
+        if let unit = insertFXNode?.auAudioUnit {
+            let bypass = usesHardInsertBypass && !isInsertActive
+            if unit.shouldBypassEffect != bypass {
+                unit.shouldBypassEffect = bypass
+            }
+        }
+        let wet: Float = (insertFXNode != nil && isInsertActive) ? 1.0 : 0.0
+        insertOutputAdapter.outputVolume = wet
+        insertDryAdapter.outputVolume = 1.0 - wet
+    }
+
+    private var insertFadeGeneration: UInt64 = 0
+
+    @discardableResult
+    private func bumpInsertFadeGeneration() -> UInt64 {
+        muteRampLock.lock()
+        defer { muteRampLock.unlock() }
+        insertFadeGeneration &+= 1
+        return insertFadeGeneration
+    }
+
+    fileprivate func currentInsertFadeGeneration() -> UInt64 {
+        muteRampLock.lock()
+        defer { muteRampLock.unlock() }
+        return insertFadeGeneration
+    }
+
+    /// Crossfade equal-power dry <-> wet in 8 passi da 3 ms, sulla stessa coda
+    /// in background della rampa di mute. Un nuovo toggle annulla quello in corso
+    /// e riparte dai volumi attuali.
+    @discardableResult
+    private func crossfadeInsert(toWet: Bool) -> UInt64 {
+        guard insertFXNode != nil, insertOutputAdapter.engine != nil else {
+            applyInsertBypassState()
+            return currentInsertFadeGeneration()
+        }
+        let generation = bumpInsertFadeGeneration()
+        let wetMixer = insertOutputAdapter
+        let dryMixer = insertDryAdapter
+        let startWet = min(1.0, max(0.0, wetMixer.outputVolume))
+        let targetWet: Float = toWet ? 1.0 : 0.0
+        let steps = 8
+        let stepMicroseconds = 3_000
+        let box = InsertFadeGenerationBox(owner: self)
+
+        for step in 1...steps {
+            let t = Float(step) / Float(steps)
+            let linear = startWet + (targetWet - startWet) * t
+            let wet = (step == steps) ? targetWet : sinf(linear * Float.pi / 2)
+            let dry = (step == steps) ? 1.0 - targetWet : cosf(linear * Float.pi / 2)
+            Self.muteRampQueue.asyncAfter(deadline: .now() + .microseconds(stepMicroseconds * step)) {
+                guard box.currentGeneration() == generation else { return }
+                wetMixer.outputVolume = wet
+                dryMixer.outputVolume = dry
+            }
+        }
+        return generation
     }
 
     /// Coda seriale per i toggle ON/BYP chiesti dall'utente (UI o MIDI).
@@ -503,10 +651,21 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         qos: .userInitiated
     )
 
-    private func applyBypassOffMain(_ node: AVAudioUnit?, bypass: Bool, slot: String) {
+    private func applyBypassOffMain(
+        _ node: AVAudioUnit?,
+        bypass: Bool,
+        slot: String,
+        delayMilliseconds: Int = 0,
+        onlyIfInsertFadeGeneration expectedGeneration: UInt64? = nil
+    ) {
         guard let unit = node?.auAudioUnit else { return }
         let channelNumber = index + 1
-        Self.bypassQueue.async {
+        let box = InsertFadeGenerationBox(owner: self)
+        Self.bypassQueue.asyncAfter(deadline: .now() + .milliseconds(delayMilliseconds)) {
+            if let expectedGeneration = expectedGeneration,
+               box.currentGeneration() != expectedGeneration {
+                return
+            }
             let start = HostTimeClock.nowTicks()
             if unit.shouldBypassEffect != bypass {
                 unit.shouldBypassEffect = bypass
@@ -524,12 +683,11 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     func syncAudioNodeVolumes() {
         player.volume = 1.0
         appliedMuteGateVolume = -1.0
-        updateMuteGateVolume()
+        updateMuteGateVolume(ramped: false)
         preInsertInputAdapter.outputVolume = 1.0
         preInsertOutputAdapter.outputVolume = 1.0
         applyPreInsertBypassState()
         insertInputAdapter.outputVolume = 1.0
-        insertOutputAdapter.outputVolume = 1.0
         applyInsertBypassState()
         faderMixerNode.outputVolume = faderVolume
 
@@ -572,8 +730,14 @@ class AudioChannelStrip: ObservableObject, Identifiable {
             return eqNode
         case .post:
             // Dopo Gain + EQ + Pre-Insert (+ Insert Pad FX se presente), prima del fader.
+            // Con il PAD OFF il segnale passa dal ramo dry (il wet e' a zero).
             if insertFXNode != nil, insertOutputAdapter.engine != nil {
-                return insertOutputAdapter
+                if isInsertActive {
+                    return insertOutputAdapter
+                }
+                if insertDryAdapter.engine != nil {
+                    return insertDryAdapter
+                }
             }
             return muteGateMixer
         }
@@ -638,6 +802,11 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
     func updateMeterSnapshot(now: CFAbsoluteTime) {
         meterAccumulator.updateSnapshot(now: now)
+        tapGlitchTracker.flushAndLogIfNeeded()
+    }
+
+    /// Solo diagnostica dei tap, senza aggiornare i meter (tick saltati).
+    func flushTapDiagnostics() {
         tapGlitchTracker.flushAndLogIfNeeded()
     }
 
@@ -2391,5 +2560,33 @@ class AudioChannelStrip: ObservableObject, Identifiable {
                 isPreparedAtFrameZero = true
             }
         }
+    }
+}
+
+/// Legge la generazione corrente della rampa di mute da un thread in background
+/// senza trattenere il canale.
+private final class MuteRampGenerationBox {
+    private weak var owner: AudioChannelStrip?
+
+    init(owner: AudioChannelStrip) {
+        self.owner = owner
+    }
+
+    func currentGeneration() -> UInt64? {
+        owner?.currentMuteRampGeneration()
+    }
+}
+
+/// Legge la generazione corrente del crossfade dell'Insert Pad da un thread
+/// in background senza trattenere il canale.
+private final class InsertFadeGenerationBox {
+    private weak var owner: AudioChannelStrip?
+
+    init(owner: AudioChannelStrip) {
+        self.owner = owner
+    }
+
+    func currentGeneration() -> UInt64? {
+        owner?.currentInsertFadeGeneration()
     }
 }
