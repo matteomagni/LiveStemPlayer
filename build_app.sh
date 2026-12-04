@@ -92,6 +92,12 @@ codesign --verify --verbose=1 "$APP_DIR"
 
 # Cartella StemPacks: punta l'app ai pack gia' esistenti, senza toccarli.
 PREF_KEY="LiveStemPlayer.customStemPacksDirectoryPath"
+# Se la cartella scelta in passato non esiste piu' (es. StemPacks spostata),
+# dimentica solo l'impostazione, cosi' l'app torna alla predefinita.
+if SAVED="$(defaults read "$BUNDLE_ID" "$PREF_KEY" 2>/dev/null)" && [[ -n "$SAVED" ]] && [[ ! -d "$SAVED" ]]; then
+  defaults delete "$BUNDLE_ID" "$PREF_KEY"
+  echo "==> La cartella impostata prima ($SAVED) non esiste piu': torno alla predefinita."
+fi
 if [[ -d "$REPO_DIR/StemPacks" ]]; then
   if CURRENT="$(defaults read "$BUNDLE_ID" "$PREF_KEY" 2>/dev/null)" && [[ -n "$CURRENT" ]]; then
     echo "==> Cartella StemPacks gia' impostata nell'app: $CURRENT (non la cambio)"
@@ -100,7 +106,12 @@ if [[ -d "$REPO_DIR/StemPacks" ]]; then
     echo "==> Cartella StemPacks impostata su: $REPO_DIR/StemPacks"
   fi
 else
-  echo "==> Nessuna ./StemPacks qui: l'app usera' ~/Music/LiveStemPlayer/StemPacks (o quella scelta in Settings)."
+  MUSIC_PACKS="$HOME/Music/LiveStemPlayer/StemPacks"
+  if [[ -d "$MUSIC_PACKS" ]]; then
+    echo "==> Nessuna ./StemPacks qui: l'app usera' $MUSIC_PACKS ($(find "$MUSIC_PACKS" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ') pack)."
+  else
+    echo "==> Nessuna ./StemPacks qui: l'app creera' $MUSIC_PACKS al primo avvio (o usera' quella scelta in Settings)."
+  fi
 fi
 
 echo
