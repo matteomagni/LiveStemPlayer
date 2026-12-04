@@ -1474,6 +1474,31 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         isPreparedAtFrameZero = false
     }
 
+    /// Vero se il completion handler non corrisponde alla vera fine del brano.
+    private func isSpuriousPlaybackCompletion() -> Bool {
+        let engineRunning = player.engine?.isRunning ?? false
+        let total = totalTimelineFramesCount
+        let sampleRate = stereoBuffer?.format.sampleRate ?? Self.targetFormat.sampleRate
+        let marginFrames = AVAudioFramePosition(max(1.0, sampleRate) * 1.0) // 1 s
+
+        if !engineRunning {
+            PerfLogger.shared.log("[PLAYBACK WARN] CH\(index + 1): completion con engine fermo -> ignorato (non è fine traccia)")
+            return true
+        }
+        if total > 0,
+           let frame = resolvedCurrentFrame(atHostTime: mach_absolute_time()),
+           frame < total - marginFrames {
+            PerfLogger.shared.log(String(
+                format: "[PLAYBACK WARN] CH%d: completion a %.1fs su %.1fs -> ignorato (non è fine traccia)",
+                index + 1,
+                Double(frame) / sampleRate,
+                Double(total) / sampleRate
+            ))
+            return true
+        }
+        return false
+    }
+
     private func setPlaybackActive(_ active: Bool) {
         scheduleStateLock.lock()
         playbackActiveFlag = active
@@ -2226,6 +2251,19 @@ class AudioChannelStrip: ObservableObject, Identifiable {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
                     self.scheduleStateLock.lock()
+                    let isCurrentCandidate = (self.activeScheduleToken == token && self.playbackActiveFlag)
+                    self.scheduleStateLock.unlock()
+                    guard isCurrentCandidate else { return }
+
+                    // .dataPlayedBack scatta anche quando il player viene fermato
+                    // (engine fermato/riconfigurato, stop interno), non solo a
+                    // fine brano. Se siamo lontani dalla fine non è un vero
+                    // "fine traccia": prima fermava TUTTA la riproduzione.
+                    if self.isSpuriousPlaybackCompletion() {
+                        return
+                    }
+
+                    self.scheduleStateLock.lock()
                     let isCurrent = (self.activeScheduleToken == token && self.playbackActiveFlag)
                     if isCurrent {
                         self.playbackActiveFlag = false
@@ -2233,6 +2271,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
                     self.scheduleStateLock.unlock()
 
                     guard isCurrent else { return }
+                    PerfLogger.shared.log("[PLAYBACK] CH\(self.index + 1): fine traccia")
                     self.hasReachedPlaybackEnd = true
                     self.onPlaybackReachedEnd?()
                 }

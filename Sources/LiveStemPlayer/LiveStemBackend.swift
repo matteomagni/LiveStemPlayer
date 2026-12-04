@@ -4627,8 +4627,8 @@ class LiveStemBackend: ObservableObject {
                     trackShiftBeats: channel.trackShiftBeats,
                     isLooping: channel.isLooping,
                     isInsertActive: channel.isInsertActive,
-                    aux1Send: channel.index < 6 ? channel.aux1Value : nil,
-                    aux2Send: channel.index < 7 ? channel.aux2Value : nil
+                    aux1Send: nil, // mandate AUX: seguono il controller, non il pack
+                    aux2Send: nil
                 )
             }
 
@@ -4651,8 +4651,8 @@ class LiveStemBackend: ObservableObject {
                 trackShiftBeats: channel.trackShiftBeats,
                 isLooping: channel.isLooping,
                 isInsertActive: channel.isInsertActive,
-                aux1Send: channel.index < 6 ? channel.aux1Value : nil,
-                aux2Send: channel.index < 7 ? channel.aux2Value : nil
+                aux1Send: nil, // mandate AUX: seguono il controller, non il pack
+                aux2Send: nil
             )
         }
     }
@@ -6253,6 +6253,24 @@ class LiveStemBackend: ObservableObject {
         return values.isEmpty ? nil : values
     }
 
+    /// Vero se TUTTI i parametri salvati coincidono con i valori vivi del plugin.
+    /// Costa solo qualche AudioUnitGetParameter (<1 ms), molto meno di un
+    /// ripristino ClassInfo su plugin Waves.
+    private func liveParametersMatch(_ saved: [String: Float]?, on audioUnit: AVAudioUnit) -> Bool {
+        guard let saved = saved, !saved.isEmpty,
+              let live = captureParameterValues(for: audioUnit) else {
+            return false
+        }
+        for (key, savedValue) in saved {
+            guard let liveValue = live[key] else { return false }
+            let tolerance = max(1e-4, abs(savedValue) * 1e-4)
+            if abs(liveValue - savedValue) > tolerance {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Vero se gli indirizzi del parameterTree coincidono con gli ID AUv2 in
     /// scope globale (caso tipico dei plugin v2 bridgiati): solo allora
     /// AudioUnitGetParameter(address) legge lo stesso parametro.
@@ -7359,12 +7377,10 @@ class LiveStemBackend: ObservableObject {
                         if let insertActive = s.isInsertActive {
                             ch.isInsertActive = insertActive
                         }
-                        if i < 6, let aux1Send = s.aux1Send {
-                            ch.aux1Value = max(0.0, min(100.0, aux1Send))
-                        }
-                        if i < 7, let aux2Send = s.aux2Send {
-                            ch.aux2Value = max(0.0, min(100.0, aux2Send))
-                        }
+                        // Mandate AUX1/AUX2 e filtro NON vengono dal pack: restano
+                        // dove sono (= posizione reale delle manopole sul
+                        // controller), come il mute. Eventuali aux1Send/aux2Send
+                        // nei metadata.json vecchi vengono ignorati.
                     } else {
                         if activeModeAtStart == .liveSet {
                             ch.resetStudioEQForLiveSetInitialState()
@@ -7649,7 +7665,10 @@ class LiveStemBackend: ObservableObject {
         }
         _ = reapplySavedPluginStateIfMatching(masterConfig, to: masterFXNode)
         _ = reapplySavedPluginStateIfMatching(aux1Config, to: aux1CustomFXNode)
-        if reapplySavedPluginStateIfMatching(aux2Config, to: aux2CustomFXNode) {
+        if let aux2Node = aux2CustomFXNode,
+           liveParametersMatch(aux2Config?.parameterValues, on: aux2Node) {
+            // Già allineato: evita un secondo ripristino (altri ~280 ms).
+        } else if reapplySavedPluginStateIfMatching(aux2Config, to: aux2CustomFXNode) {
             syncChannel8KnobsFromAux2Parameters()
         }
     }
@@ -7873,6 +7892,15 @@ class LiveStemBackend: ObservableObject {
 
             case .keepExistingAndApplyState(let stateData, let builtInParameters, let parameterValues):
                 let target: AVAudioUnit = aux2CustomFXNode ?? aux2FXNode
+                // J37 fisso su AUX2: ripristinare lo stato costa ~280 ms sul main
+                // thread. Se i parametri vivi coincidono già con quelli salvati
+                // (caso tipico cambiando pack) non c'è niente da fare.
+                if aux2CustomFXNode != nil,
+                   liveParametersMatch(parameterValues, on: target) {
+                    aux2PluginError = nil
+                    syncChannel8KnobsFromAux2Parameters()
+                    break
+                }
                 applyFullState(stateData, to: target, parameterValues: parameterValues)
                 if aux2CustomFXNode == nil {
                     applyBuiltInFXParameters(builtInParameters, to: target, aux: 2)
@@ -8640,6 +8668,7 @@ class LiveStemBackend: ObservableObject {
     private func handleChannelPlaybackEnded() {
         guard isPlaying else { return }
         if !channels.contains(where: { $0.isPlaybackActive }) {
+            PerfLogger.shared.log("[PLAYBACK] Tutti gli stem finiti -> stop")
             stopAll()
         }
     }
