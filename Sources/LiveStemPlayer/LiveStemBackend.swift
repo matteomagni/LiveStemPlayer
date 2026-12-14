@@ -1217,7 +1217,12 @@ class LiveStemBackend: ObservableObject {
         qos: .userInteractive
     )
 
-    private let midiTemplate: UInt8 = 2
+    /// Template del Launch Control XL a cui sono indirizzati i LED (SysEx).
+    /// 0-7 = User 1-8, 8-15 = Factory 1-8. All'avvio l'app seleziona
+    /// `preferredLaunchControlTemplate` sul controller; se poi il template
+    /// viene cambiato a mano, i LED seguono quello attivo.
+    private var midiTemplate: UInt8 = 2
+    private static let preferredLaunchControlTemplate: UInt8 = 2 // User 3
     private var channelStateSubscriptions = Set<AnyCancellable>()
     private let pluginWindowManager = PluginGUIWindowManager()
 
@@ -8350,6 +8355,7 @@ class LiveStemBackend: ObservableObject {
 
         var parsedMessages: [(type: UInt8, number: UInt8, value: UInt8)] = []
         parsedMessages.reserveCapacity(Int(numPackets))
+        var launchControlTemplateChange: UInt8?
 
         for _ in 0..<numPackets {
             let packetLength = Int(packetPtr.pointee.length)
@@ -8357,9 +8363,18 @@ class LiveStemBackend: ObservableObject {
             withUnsafeBytes(of: packetPtr.pointee.data) { rawData in
                 let count = min(packetLength, rawData.count)
                 parseMIDIBytes(rawData, count: count, into: &parsedMessages)
+                if let template = Self.launchControlTemplate(inSysEx: rawData, count: count) {
+                    launchControlTemplateChange = template
+                }
             }
 
             packetPtr = MIDIPacketNext(packetPtr)
+        }
+
+        if let template = launchControlTemplateChange {
+            DispatchQueue.main.async { [weak self] in
+                self?.handleLaunchControlTemplateChanged(template)
+            }
         }
 
         guard !parsedMessages.isEmpty else { return }
@@ -9314,6 +9329,10 @@ class LiveStemBackend: ObservableObject {
             midiDestination = foundDestination
             if changed {
                 print("[MIDI OUT] Connesso a: \(foundName)")
+                // I LED via SysEx valgono solo per il template indicato: se il
+                // controller e' su un altro template (es. dopo una riaccensione
+                // o un reset) resta coi colori di default. Lo selezioniamo noi.
+                selectLaunchControlTemplate(Self.preferredLaunchControlTemplate)
                 syncAllChannelLEDs()
             }
         } else {
@@ -9326,10 +9345,65 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
+    private static let launchControlTemplateSysExHeader: [UInt8] = [
+        0xF0, 0x00, 0x20, 0x29, 0x02, 0x11, 0x77
+    ]
+
+    /// Riconosce il SysEx che il Launch Control XL invia quando si cambia
+    /// template: F0 00 20 29 02 11 77 <template> F7.
+    private static func launchControlTemplate(
+        inSysEx bytes: UnsafeRawBufferPointer,
+        count: Int
+    ) -> UInt8? {
+        let header = launchControlTemplateSysExHeader
+        var start = 0
+        while start + header.count + 2 <= count {
+            guard bytes[start] == 0xF0 else {
+                start += 1
+                continue
+            }
+            var matches = true
+            for (offset, byte) in header.enumerated() where bytes[start + offset] != byte {
+                matches = false
+                break
+            }
+            if matches {
+                let template = bytes[start + header.count]
+                if template < 16, bytes[start + header.count + 1] == 0xF7 {
+                    return template
+                }
+            }
+            start += 1
+        }
+        return nil
+    }
+
+    private func handleLaunchControlTemplateChanged(_ template: UInt8) {
+        guard template != midiTemplate else { return }
+        print("[MIDI OUT] Launch Control XL: template \(template < 8 ? "User \(template + 1)" : "Factory \(template - 7)") attivo, LED riallineati")
+        midiTemplate = template
+        syncAllChannelLEDs()
+    }
+
+    private func selectLaunchControlTemplate(_ template: UInt8) {
+        midiTemplate = template
+        sendSysEx([0xF0, 0x00, 0x20, 0x29, 0x02, 0x11, 0x77, template, 0xF7])
+    }
+
     private func sendLED(index: UInt8, value: UInt8) {
+        sendSysEx([
+            0xF0, 0x00, 0x20, 0x29,
+            0x02, 0x11, 0x78,
+            midiTemplate,
+            index,
+            value,
+            0xF7
+        ], logLabel: "LED \(index)")
+    }
+
+    private func sendSysEx(_ bytes: [UInt8], logLabel: String = "SysEx") {
         let port = midiOutputPort
         let destination = midiDestination
-        let template = midiTemplate
         guard port != 0, destination != 0 else {
             return
         }
@@ -9337,15 +9411,6 @@ class LiveStemBackend: ObservableObject {
         midiOutputQueue.async {
             var packetList = MIDIPacketList()
             let packet = MIDIPacketListInit(&packetList)
-
-            let bytes: [UInt8] = [
-                0xF0, 0x00, 0x20, 0x29,
-                0x02, 0x11, 0x78,
-                template,
-                index,
-                value,
-                0xF7
-            ]
 
             bytes.withUnsafeBufferPointer { buffer in
                 guard let baseAddress = buffer.baseAddress else {
@@ -9369,7 +9434,7 @@ class LiveStemBackend: ObservableObject {
             )
 
             if status != noErr {
-                print("[MIDI ERROR] LED \(index): \(status)")
+                print("[MIDI ERROR] \(logLabel): \(status)")
             }
         }
     }
