@@ -118,7 +118,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     @Published var displayName: String
 
     let player = AVAudioPlayerNode()
-    let eqNode = AVAudioUnitEQ(numberOfBands: 5)
+    let eqNode = AVAudioUnitEQ(numberOfBands: 4)
 
     // Pre-Insert FX seriale in alto (post-EQ, pre-MuteGate, incluso nel freeze)
     let preInsertInputAdapter = AVAudioMixerNode()
@@ -144,6 +144,10 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     var insertLoadRequestID = UUID()
 
     let faderMixerNode = AVAudioMixerNode() // Volume post-mute
+    /// Filtro live DJ (Row 3 MIDI), dopo l'Insert Pad FX e il fader, prima di
+    /// Main e AUX: filtra anche la coda del PAD. Band 0 = LPF/HPF risonante,
+    /// globalGain = gate a filtro tutto chiuso (rampa, niente click).
+    let filterNode = AVAudioUnitEQ(numberOfBands: 1)
     let aux1SendNode = AVAudioMixerNode()
     let aux2SendNode = AVAudioMixerNode()
 
@@ -225,6 +229,9 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     private var appliedFilterBypass: Bool = true
     private var appliedFilterType: AVAudioUnitEQFilterType? = nil
     private var appliedFilterBandwidth: Float = -1.0
+    /// true = gate del filtro aperto (globalGain 0 dB), false = chiuso (-96 dB).
+    private var appliedFilterGateOpen: Bool = true
+    private var filterGateRampGeneration: UInt64 = 0
     private var appliedMuteGateVolume: Float = -1.0
 
     var onAux1ValueChanged: ((Double) -> Void)?
@@ -513,7 +520,9 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     }
 
     private func updateMuteGateVolume(ramped: Bool = true) {
-        let targetVolume: Float = (isMuted || isFilterClosed) ? 0.0 : 1.0
+        // Il filtro chiuso non passa piu' da qui: il suo gate e' sul filterNode
+        // (dopo il PAD), cosi' chiudendo il filtro si spegne anche la coda del PAD.
+        let targetVolume: Float = isMuted ? 0.0 : 1.0
         guard appliedMuteGateVolume != targetVolume else { return }
         let startVolume = appliedMuteGateVolume < 0 ? targetVolume : muteGateMixer.outputVolume
         appliedMuteGateVolume = targetVolume
@@ -684,6 +693,10 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         player.volume = 1.0
         appliedMuteGateVolume = -1.0
         updateMuteGateVolume(ramped: false)
+        bumpFilterGateRampGeneration()
+        appliedFilterGateOpen = !isFilterClosed
+        filterNode.globalGain = appliedFilterGateOpen ? 0.0 : Self.filterGateClosedDB
+        setFilterNodeBypass(appliedFilterBypass)
         preInsertInputAdapter.outputVolume = 1.0
         preInsertOutputAdapter.outputVolume = 1.0
         applyPreInsertBypassState()
@@ -810,7 +823,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         tapGlitchTracker.flushAndLogIfNeeded()
     }
 
-    // MARK: - SSL 4000E EQ (HF, HMF, LMF, LF + Live Sweep Filter su band[4])
+    // MARK: - SSL 4000E EQ (HF, HMF, LMF, LF; il Live Sweep Filter e' su filterNode)
 
     static let hfFreqStops: [(norm: Double, value: Double)] = [
         (0.0, 1500.0), (1.0 / 6.0, 2000.0), (2.0 / 6.0, 5000.0),
@@ -1012,17 +1025,20 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         hf.gain = 0.0
         hf.bypass = true
 
-        // Quinta banda (index 4) riservata al Filter live DJ (Row 3 MIDI)
-        eqNode.bands[4].bypass = true
+        // Filter live DJ (Row 3 MIDI): nodo dedicato dopo l'Insert Pad FX.
+        filterNode.bypass = true
+        filterNode.globalGain = 0.0
+        filterNode.bands[0].bypass = true
         appliedFilterBypass = true
         appliedFilterType = nil
         appliedFilterBandwidth = -1.0
+        appliedFilterGateOpen = true
 
         applyEQSettings()
     }
 
     func applyEQSettings() {
-        guard eqNode.bands.count >= 5 else { return }
+        guard eqNode.bands.count >= 4 else { return }
 
         Self.configureSSL4000EQBands(
             on: eqNode,
@@ -1056,8 +1072,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
             abs(hfGainDB) >= 0.01
         )
         let hasActiveGain = abs(gainValue) >= 0.01
-        let hasLiveFilter = !appliedFilterBypass
-        let targetBypass = !(hasActiveStudioBand || hasActiveGain || hasLiveFilter)
+        let targetBypass = !(hasActiveStudioBand || hasActiveGain)
         if eqNode.bypass != targetBypass {
             eqNode.bypass = targetBypass
         }
@@ -1065,29 +1080,107 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
     // MARK: - Filter
 
+    private func setFilterNodeBypass(_ bypass: Bool) {
+        if filterNode.bands[0].bypass != bypass {
+            filterNode.bands[0].bypass = bypass
+        }
+        if filterNode.bypass != bypass {
+            filterNode.bypass = bypass
+        }
+    }
+
+    /// Gate del filtro tutto chiuso, sul filterNode (dopo il PAD): rampa di
+    /// ~24 ms sul globalGain, come la rampa del mute.
+    private func updateFilterGate(ramped: Bool = true) {
+        let targetOpen = !isFilterClosed
+        guard appliedFilterGateOpen != targetOpen else { return }
+        appliedFilterGateOpen = targetOpen
+        let generation = bumpFilterGateRampGeneration()
+        let targetDB: Float = targetOpen ? 0.0 : Self.filterGateClosedDB
+        guard ramped else {
+            filterNode.globalGain = targetDB
+            return
+        }
+
+        let node = filterNode
+        let startAmp = Self.amplitude(fromDB: node.globalGain)
+        let targetAmp: Float = targetOpen ? 1.0 : 0.0
+        let steps = 8
+        let stepMicroseconds = 3_000
+        let box = FilterGateGenerationBox(owner: self)
+
+        for step in 1...steps {
+            let t = Float(step) / Float(steps)
+            let shaped = targetAmp > startAmp ? t * t : 1.0 - (1.0 - t) * (1.0 - t)
+            let amp = startAmp + (targetAmp - startAmp) * shaped
+            let db = (step == steps) ? targetDB : Self.decibels(fromAmplitude: amp)
+            Self.muteRampQueue.asyncAfter(deadline: .now() + .microseconds(stepMicroseconds * step)) {
+                guard box.currentGeneration() == generation else { return }
+                node.globalGain = db
+            }
+        }
+    }
+
+    private static let filterGateClosedDB: Float = -96.0
+
+    private static func amplitude(fromDB db: Float) -> Float {
+        db <= filterGateClosedDB ? 0.0 : powf(10.0, db / 20.0)
+    }
+
+    private static func decibels(fromAmplitude amp: Float) -> Float {
+        guard amp > 0.0 else { return filterGateClosedDB }
+        return max(filterGateClosedDB, min(0.0, 20.0 * log10f(amp)))
+    }
+
+    @discardableResult
+    private func bumpFilterGateRampGeneration() -> UInt64 {
+        muteRampLock.lock()
+        defer { muteRampLock.unlock() }
+        filterGateRampGeneration &+= 1
+        return filterGateRampGeneration
+    }
+
+    fileprivate func currentFilterGateRampGeneration() -> UInt64 {
+        muteRampLock.lock()
+        defer { muteRampLock.unlock() }
+        return filterGateRampGeneration
+    }
+
     func applyFilter() {
-        guard eqNode.bands.count > 4 else { return }
+        guard filterNode.bands.count > 0 else { return }
 
         let startTicks = HostTimeClock.nowTicks()
-        let filterBand = eqNode.bands[4]
+        let filterBand = filterNode.bands[0]
         let val = min(100.0, max(0.0, filterValue))
         let newMode: FilterLogMode
         var resolvedFreq: Float = 0.0
 
         if abs(val - 50.0) < 0.5 {
             newMode = .bypass
+            let wasGateClosed = !appliedFilterGateOpen
+            updateFilterGate()
             if !appliedFilterBypass {
-                filterBand.bypass = true
                 appliedFilterBypass = true
+                if wasGateClosed {
+                    // Da tutto chiuso al centro in un colpo solo: il bypass
+                    // aspetta la fine della rampa del gate, altrimenti il
+                    // segnale tornerebbe a 0 dB di colpo (click).
+                    let generation = currentFilterGateRampGeneration()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(40)) { [weak self] in
+                        guard let self = self,
+                              self.appliedFilterBypass,
+                              self.currentFilterGateRampGeneration() == generation else { return }
+                        self.setFilterNodeBypass(true)
+                    }
+                } else {
+                    setFilterNodeBypass(true)
+                }
             }
-            updateMuteGateVolume()
-            updateMasterEQNodeBypassState()
         } else {
             if appliedFilterBypass {
-                filterBand.bypass = false
                 appliedFilterBypass = false
+                setFilterNodeBypass(false)
             }
-            updateMasterEQNodeBypassState()
 
             let movement = min(1.0, abs(val - 50.0) / 50.0)
             if appliedFilterBandwidth != 0.20 {
@@ -1117,7 +1210,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
                 filterBand.frequency = resolvedFreq
             }
 
-            updateMuteGateVolume()
+            updateFilterGate()
         }
 
         let endTicks = HostTimeClock.nowTicks()
@@ -2574,6 +2667,20 @@ private final class MuteRampGenerationBox {
 
     func currentGeneration() -> UInt64? {
         owner?.currentMuteRampGeneration()
+    }
+}
+
+/// Legge la generazione corrente della rampa del gate del filtro da un
+/// thread in background senza trattenere il canale.
+private final class FilterGateGenerationBox {
+    private weak var owner: AudioChannelStrip?
+
+    init(owner: AudioChannelStrip) {
+        self.owner = owner
+    }
+
+    func currentGeneration() -> UInt64? {
+        owner?.currentFilterGateRampGeneration()
     }
 }
 
