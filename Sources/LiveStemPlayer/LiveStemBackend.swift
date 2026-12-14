@@ -9458,8 +9458,17 @@ class LiveStemBackend: ObservableObject {
             if status != noErr {
                 print("[MIDI ERROR] \(logLabel): \(status)")
             }
+
+            // Il Launch Control XL perde i SysEx se arrivano a raffica (es.
+            // 22 LED x 16 template all'avvio o al caricamento di un pack):
+            // una piccola pausa tra un messaggio e l'altro, sulla coda MIDI
+            // dedicata, li fa arrivare tutti. In diagnostica i print facevano
+            // gia' da pausa, per questo li' funzionava.
+            usleep(Self.sysExSpacingMicroseconds)
         }
     }
+
+    private static let sysExSpacingMicroseconds: useconds_t = 1_500
 
     private func updateChannelLEDs(_ channel: AudioChannelStrip) {
         updateMuteLED(
