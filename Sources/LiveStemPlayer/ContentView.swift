@@ -66,6 +66,7 @@ struct HeaderView: View {
                 operatingModeSection
 
                 meterTapSection
+                launchControlTemplateSection
 
                 bpmControlSection
                     .sheet(isPresented: $isSetAllInsertPickerPresented) {
@@ -187,6 +188,33 @@ struct HeaderView: View {
                 .buttonStyle(PlainButtonStyle())
                 .disabled(backend.operatingMode == .liveSet)
             }
+        }
+        .padding(3)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(6)
+    }
+
+    /// Template del Launch Control XL a cui mandare i colori dei LED.
+    /// Deve essere lo stesso selezionato sul controller.
+    private var launchControlTemplateSection: some View {
+        HStack(spacing: 2) {
+            Text("LED LCXL")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundColor(Color.secondary)
+                .padding(.horizontal, 3)
+
+            Picker("", selection: $backend.launchControlLEDTemplate) {
+                Text("Off").tag(-1)
+                ForEach(0..<8, id: \.self) { index in
+                    Text("User \(index + 1)").tag(index)
+                }
+                ForEach(8..<16, id: \.self) { index in
+                    Text("Factory \(index - 7)").tag(index)
+                }
+            }
+            .pickerStyle(PopUpButtonPickerStyle())
+            .labelsHidden()
+            .frame(width: 92)
         }
         .padding(3)
         .background(Color.secondary.opacity(0.08))
