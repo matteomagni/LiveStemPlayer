@@ -1217,12 +1217,11 @@ class LiveStemBackend: ObservableObject {
         qos: .userInteractive
     )
 
-    /// Template del Launch Control XL a cui sono indirizzati i LED (SysEx).
-    /// 0-7 = User 1-8, 8-15 = Factory 1-8. All'avvio l'app seleziona
-    /// `preferredLaunchControlTemplate` sul controller; se poi il template
-    /// viene cambiato a mano, i LED seguono quello attivo.
-    private var midiTemplate: UInt8 = 2
-    private static let preferredLaunchControlTemplate: UInt8 = 2 // User 3
+    /// Template attivo del Launch Control XL a cui sono indirizzati i LED
+    /// (SysEx; 0-7 = User 1-8, 8-15 = Factory 1-8). Nessun template fisso:
+    /// il controller lo comunica solo quando viene cambiato, quindi finche'
+    /// non si cambia template almeno una volta i LED non vengono aggiornati.
+    private var midiTemplate: UInt8?
     private var channelStateSubscriptions = Set<AnyCancellable>()
     private let pluginWindowManager = PluginGUIWindowManager()
 
@@ -9329,10 +9328,9 @@ class LiveStemBackend: ObservableObject {
             midiDestination = foundDestination
             if changed {
                 print("[MIDI OUT] Connesso a: \(foundName)")
-                // I LED via SysEx valgono solo per il template indicato: se il
-                // controller e' su un altro template (es. dopo una riaccensione
-                // o un reset) resta coi colori di default. Lo selezioniamo noi.
-                selectLaunchControlTemplate(Self.preferredLaunchControlTemplate)
+                if midiTemplate == nil {
+                    print("[MIDI OUT] Template attivo non ancora noto: cambia template sul Launch Control XL per attivare i LED")
+                }
                 syncAllChannelLEDs()
             }
         } else {
@@ -9385,16 +9383,12 @@ class LiveStemBackend: ObservableObject {
         syncAllChannelLEDs()
     }
 
-    private func selectLaunchControlTemplate(_ template: UInt8) {
-        midiTemplate = template
-        sendSysEx([0xF0, 0x00, 0x20, 0x29, 0x02, 0x11, 0x77, template, 0xF7])
-    }
-
     private func sendLED(index: UInt8, value: UInt8) {
+        guard let template = midiTemplate else { return }
         sendSysEx([
             0xF0, 0x00, 0x20, 0x29,
             0x02, 0x11, 0x78,
-            midiTemplate,
+            template,
             index,
             value,
             0xF7
