@@ -69,19 +69,29 @@ struct HeaderView: View {
 
                 bpmControlSection
                     .sheet(isPresented: $isSetAllInsertPickerPresented) {
-                        AUPluginPickerModal(
-                            slotTitle: "ALL INSERT PAD FX",
-                            catalog: AUPluginCatalog.shared,
-                            allowNone: false
-                        ) { choice in
-                            switch choice {
-                            case .none:
-                                break
-                            case .builtIn(let type):
-                                self.backend.setAllInsertPadBuiltIn(type: type)
-                            case .audioUnit(let component):
-                                self.backend.setAllInsertPadPlugin(component)
-                            }
+                        // IsolatedHost: la finestra non si ricalcola a ogni
+                        // aggiornamento del backend (meter, clock...).
+                        IsolatedHost(id: "fx-picker-all-insert") {
+                            AnyView(
+                                AUPluginPickerModal(
+                                    slotTitle: "ALL INSERT PAD FX",
+                                    catalog: AUPluginCatalog.shared,
+                                    allowNone: false,
+                                    onSelect: { choice in
+                                        switch choice {
+                                        case .none:
+                                            break
+                                        case .builtIn(let type):
+                                            self.backend.setAllInsertPadBuiltIn(type: type)
+                                        case .audioUnit(let component):
+                                            self.backend.setAllInsertPadPlugin(component)
+                                        }
+                                    },
+                                    onClose: {
+                                        self.isSetAllInsertPickerPresented = false
+                                    }
+                                )
+                            )
                         }
                         .frame(width: 620, height: 540)
                     }
@@ -570,12 +580,22 @@ struct MixerStripsView: View {
             self.catalog.refresh()
         }
         .sheet(item: $pickerTarget) { target in
-            AUPluginPickerModal(
-                slotTitle: target.title,
-                catalog: self.catalog,
-                allowNone: target.allowNone
-            ) { choice in
-                self.handlePick(target, choice)
+            // IsolatedHost: la finestra non si ricalcola a ogni
+            // aggiornamento del backend (meter, clock...).
+            IsolatedHost(id: target.id) {
+                AnyView(
+                    AUPluginPickerModal(
+                        slotTitle: target.title,
+                        catalog: self.catalog,
+                        allowNone: target.allowNone,
+                        onSelect: { choice in
+                            self.handlePick(target, choice)
+                        },
+                        onClose: {
+                            self.pickerTarget = nil
+                        }
+                    )
+                )
             }
             .frame(width: 620, height: 540)
         }
@@ -1817,24 +1837,32 @@ private struct FXCatalogEntry: Identifiable {
 
 struct AUPluginPickerModal: View {
     let slotTitle: String
-    @ObservedObject var catalog: AUPluginCatalog
+    /// NON osservato: la lista non deve ridisegnarsi tutta quando cambia un
+    /// preferito. Scansione e preferiti arrivano tramite onReceive.
+    let catalog: AUPluginCatalog
     var allowNone: Bool = false
 
     let onSelect: (FXSelectionChoice) -> Void
+    /// Chiude la finestra. La vista vive in un IsolatedHost (NSHostingView
+    /// separato) per non ricalcolarsi a ogni aggiornamento del mixer, quindi
+    /// presentationMode non arriva fin qui: la chiusura la fa il chiamante.
+    let onClose: () -> Void
 
-    @Environment(\.presentationMode) var presentationMode
+    private enum Tab: Hashable {
+        case all
+        case favorites
+    }
 
+    @State private var tab: Tab = AUPluginCatalog.shared.favoriteKeys.isEmpty ? .all : .favorites
     @State private var searchText = ""
     @State private var selectedCategory = "All"
+    @State private var isScanning = false
 
     @State private var entries: [FXCatalogEntry] = []
     @State private var filteredEntries: [FXCatalogEntry] = []
 
-    private static let favoritesCategory = "★ Preferiti"
-
     private let categories = [
         "All",
-        AUPluginPickerModal.favoritesCategory,
         "Reverb",
         "Delay",
         "Dynamics",
@@ -1852,11 +1880,26 @@ struct AUPluginPickerModal: View {
                 Spacer()
 
                 Button("Cancel") {
-                    presentationMode.wrappedValue.dismiss()
+                    onClose()
                 }
             }
 
-            Divider()
+            Picker(
+                "",
+                selection: Binding(
+                    get: { tab },
+                    set: {
+                        tab = $0
+                        applyFilter()
+                    }
+                )
+            ) {
+                Text("Tutti").tag(Tab.all)
+                Text("★ Preferiti").tag(Tab.favorites)
+            }
+            .pickerStyle(SegmentedPickerStyle())
+            .labelsHidden()
+            .frame(width: 260)
 
             HStack {
                 Text("⌕")
@@ -1906,7 +1949,7 @@ struct AUPluginPickerModal: View {
 
             Divider()
 
-            if catalog.isScanning && entries.count <= AuxEffectType.allCases.count {
+            if isScanning && entries.count <= AuxEffectType.allCases.count + 1 {
                 Spacer()
                 Text("Scanning Audio Units...")
                     .foregroundColor(.secondary)
@@ -1914,13 +1957,21 @@ struct AUPluginPickerModal: View {
 
             } else if filteredEntries.isEmpty {
                 Spacer()
-                Text("No matching effects found")
+                Text(emptyMessage)
                     .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity)
                 Spacer()
 
             } else {
                 List(filteredEntries) { entry in
-                    pluginRow(entry)
+                    FXPluginRow(
+                        entry: entry,
+                        catalog: self.catalog,
+                        onSelect: {
+                            self.onSelect(entry.choice)
+                            self.onClose()
+                        }
+                    )
                 }
                 .listStyle(PlainListStyle())
             }
@@ -1931,29 +1982,39 @@ struct AUPluginPickerModal: View {
                 Button("Refresh Catalog") {
                     catalog.refresh()
                 }
-                .disabled(catalog.isScanning)
+                .disabled(isScanning)
 
                 Spacer()
 
                 Button("Close") {
-                    presentationMode.wrappedValue.dismiss()
+                    onClose()
                 }
             }
         }
         .padding(20)
-        .onAppear {
-            rebuildEntries(catalog.components)
-        }
+        // @Published invia subito il valore attuale: basta questo, senza
+        // un ulteriore rebuild in onAppear.
         .onReceive(catalog.$components) { components in
             rebuildEntries(components)
         }
+        .onReceive(catalog.$isScanning) { scanning in
+            isScanning = scanning
+        }
         .onReceive(catalog.$favoriteKeys) { _ in
-            // Il @Published notifica in willSet: rifiltra al giro successivo
-            // del main loop, quando il nuovo set è già assegnato.
+            // Solo la scheda Preferiti dipende dall'elenco dei preferiti.
+            // @Published notifica in willSet: rifiltra al giro successivo.
+            guard tab == .favorites else { return }
             DispatchQueue.main.async {
                 applyFilter()
             }
         }
+    }
+
+    private var emptyMessage: String {
+        if tab == .favorites && catalog.favoriteKeys.isEmpty {
+            return "Nessun preferito: nella scheda Tutti clicca ☆ accanto a un effetto"
+        }
+        return "No matching effects found"
     }
 
     // MARK: - Data preparation
@@ -1990,17 +2051,16 @@ struct AUPluginPickerModal: View {
         }
 
         let pluginEntries: [FXCatalogEntry] = components.map { component in
-            let pluginCategory = self.category(for: component)
+            let name = component.name
+            let manufacturer = component.manufacturerName
+            let pluginCategory = AUPluginPickerModal.category(forName: name)
 
             return FXCatalogEntry(
-                id: "\(component.manufacturerName)|\(component.name)|\(component.audioComponentDescription.componentSubType)",
+                id: "\(manufacturer)|\(name)|\(component.audioComponentDescription.componentSubType)",
                 choice: .audioUnit(component),
-                name: component.name,
-                manufacturer: component.manufacturerName,
-                searchIndex: (
-                    component.name + " " +
-                    component.manufacturerName
-                ).lowercased(),
+                name: name,
+                manufacturer: manufacturer,
+                searchIndex: (name + " " + manufacturer).lowercased(),
                 category: pluginCategory,
                 isBuiltIn: false,
                 favoriteKey: AUPluginCatalog.favoriteKey(for: component)
@@ -2018,52 +2078,32 @@ struct AUPluginPickerModal: View {
             in: .whitespacesAndNewlines
         ).lowercased()
 
+        let onlyFavorites = tab == .favorites
         let favorites = catalog.favoriteKeys
-        let onlyFavorites = selectedCategory == AUPluginPickerModal.favoritesCategory
 
-        let matching = entries.filter { entry in
-            let isFavorite = entry.favoriteKey.map { favorites.contains($0) } ?? false
+        filteredEntries = entries.filter { entry in
+            if onlyFavorites {
+                // Il Bypass (senza chiave) resta disponibile anche qui.
+                if let key = entry.favoriteKey, !favorites.contains(key) {
+                    return false
+                }
+            }
 
             let matchesSearch =
                 query.isEmpty || entry.searchIndex.contains(query)
 
-            let matchesCategory: Bool
-            if selectedCategory == "All" {
-                matchesCategory = true
-            } else if onlyFavorites {
-                // In "Preferiti" resta visibile anche il Bypass, se previsto.
-                matchesCategory = isFavorite || entry.favoriteKey == nil
-            } else {
-                matchesCategory = entry.category == selectedCategory
-            }
+            let matchesCategory =
+                selectedCategory == "All" ||
+                entry.category == selectedCategory
 
             return matchesSearch && matchesCategory
         }
-
-        // Ordine: Bypass (se c'è), poi i preferiti, poi tutto il resto,
-        // mantenendo l'ordine originale dentro ciascun gruppo.
-        var bypass: [FXCatalogEntry] = []
-        var favoriteEntries: [FXCatalogEntry] = []
-        var others: [FXCatalogEntry] = []
-        for entry in matching {
-            if let key = entry.favoriteKey {
-                if favorites.contains(key) {
-                    favoriteEntries.append(entry)
-                } else {
-                    others.append(entry)
-                }
-            } else {
-                bypass.append(entry)
-            }
-        }
-
-        filteredEntries = bypass + favoriteEntries + others
     }
 
     // MARK: - Category detection
 
-    private func category(for component: AVAudioUnitComponent) -> String {
-        let name = component.name.lowercased()
+    private static func category(forName rawName: String) -> String {
+        let name = rawName.lowercased()
 
         if name.contains("reverb") || name.contains("space designer") {
             return "Reverb"
@@ -2097,61 +2137,63 @@ struct AUPluginPickerModal: View {
 
         return "Other"
     }
+}
 
-    // MARK: - Favorite toggle
+// MARK: - Plugin Row
 
-    /// Stellina per segnare/togliere un preferito. Il Bypass non ha stellina,
-    /// solo uno spazio vuoto per tenere allineate le righe.
-    private func favoriteToggle(_ entry: FXCatalogEntry) -> AnyView {
-        guard let key = entry.favoriteKey else {
-            return AnyView(Color.clear.frame(width: 20, height: 20))
-        }
+/// Riga leggera ad altezza fissa: la List (NSTableView) non deve misurare
+/// ogni riga e scorre più fluida su macOS 10.15.
+private struct FXPluginRow: View {
+    let entry: FXCatalogEntry
+    let catalog: AUPluginCatalog
+    let onSelect: () -> Void
 
-        let isFavorite = catalog.isFavorite(key)
-
-        return AnyView(
-            Button(action: {
-                self.catalog.toggleFavorite(key)
-            }) {
-                Text(isFavorite ? "★" : "☆")
-                    .font(.system(size: 15))
-                    .foregroundColor(isFavorite ? .yellow : .secondary)
-                    .frame(width: 20, height: 20)
-                    .contentShape(Rectangle())
+    var body: some View {
+        HStack(spacing: 10) {
+            if entry.favoriteKey != nil {
+                FXFavoriteStar(key: entry.favoriteKey!, catalog: catalog)
+            } else {
+                Color.clear.frame(width: 20, height: 20)
             }
-            .buttonStyle(PlainButtonStyle())
-        )
-    }
 
-    // MARK: - Plugin Row
-
-    private func pluginRow(_ entry: FXCatalogEntry) -> some View {
-        HStack(spacing: 12) {
-            favoriteToggle(entry)
-
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(entry.name)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(entry.isBuiltIn ? .orange : .primary)
+                    .lineLimit(1)
 
-                HStack(spacing: 8) {
-                    Text(entry.manufacturer)
-                    Text("·")
-                    Text(entry.category)
-                }
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
+                Text("\(entry.manufacturer) · \(entry.category)")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            Button("Select") {
-                onSelect(entry.choice)
-                presentationMode.wrappedValue.dismiss()
-            }
-            .font(.system(size: 11, weight: .semibold))
+            Button("Select", action: onSelect)
+                .font(.system(size: 11, weight: .semibold))
         }
-        .padding(8)
+        .frame(height: 34)
+    }
+}
+
+/// Stellina dei preferiti. È l'unica parte che osserva il catalogo, quindi
+/// un clic ridisegna solo le stelline e non tutta la lista.
+private struct FXFavoriteStar: View {
+    let key: String
+    @ObservedObject var catalog: AUPluginCatalog
+
+    var body: some View {
+        Button(action: {
+            self.catalog.toggleFavorite(self.key)
+        }) {
+            Text(catalog.isFavorite(key) ? "★" : "☆")
+                .font(.system(size: 15))
+                .foregroundColor(catalog.isFavorite(key) ? .yellow : .secondary)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
     }
 }
 
