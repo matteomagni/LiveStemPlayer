@@ -1809,6 +1809,8 @@ private struct FXCatalogEntry: Identifiable {
     let searchIndex: String
     let category: String
     let isBuiltIn: Bool
+    /// Chiave per i preferiti; nil per le voci che non si possono segnare (Bypass).
+    let favoriteKey: String?
 }
 
 // MARK: - AU Plugin Picker Modal
@@ -1828,8 +1830,11 @@ struct AUPluginPickerModal: View {
     @State private var entries: [FXCatalogEntry] = []
     @State private var filteredEntries: [FXCatalogEntry] = []
 
+    private static let favoritesCategory = "★ Preferiti"
+
     private let categories = [
         "All",
+        AUPluginPickerModal.favoritesCategory,
         "Reverb",
         "Delay",
         "Dynamics",
@@ -1942,6 +1947,13 @@ struct AUPluginPickerModal: View {
         .onReceive(catalog.$components) { components in
             rebuildEntries(components)
         }
+        .onReceive(catalog.$favoriteKeys) { _ in
+            // Il @Published notifica in willSet: rifiltra al giro successivo
+            // del main loop, quando il nuovo set è già assegnato.
+            DispatchQueue.main.async {
+                applyFilter()
+            }
+        }
     }
 
     // MARK: - Data preparation
@@ -1957,7 +1969,8 @@ struct AUPluginPickerModal: View {
                     manufacturer: "Rimuovi plugin / Bypass diretto",
                     searchIndex: "nessun effetto bypass rimuovi vuoto clear none",
                     category: "All",
-                    isBuiltIn: true
+                    isBuiltIn: true,
+                    favoriteKey: nil
                 )
             ]
         }
@@ -1971,7 +1984,8 @@ struct AUPluginPickerModal: View {
                 manufacturer: "Built-in (Apple AU)",
                 searchIndex: "\(type.defaultDisplayName) built-in apple \(category)".lowercased(),
                 category: category,
-                isBuiltIn: true
+                isBuiltIn: true,
+                favoriteKey: AUPluginCatalog.favoriteKey(forBuiltIn: type.rawValue)
             )
         }
 
@@ -1988,7 +2002,8 @@ struct AUPluginPickerModal: View {
                     component.manufacturerName
                 ).lowercased(),
                 category: pluginCategory,
-                isBuiltIn: false
+                isBuiltIn: false,
+                favoriteKey: AUPluginCatalog.favoriteKey(for: component)
             )
         }
 
@@ -2003,16 +2018,46 @@ struct AUPluginPickerModal: View {
             in: .whitespacesAndNewlines
         ).lowercased()
 
-        filteredEntries = entries.filter { entry in
+        let favorites = catalog.favoriteKeys
+        let onlyFavorites = selectedCategory == AUPluginPickerModal.favoritesCategory
+
+        let matching = entries.filter { entry in
+            let isFavorite = entry.favoriteKey.map { favorites.contains($0) } ?? false
+
             let matchesSearch =
                 query.isEmpty || entry.searchIndex.contains(query)
 
-            let matchesCategory =
-                selectedCategory == "All" ||
-                entry.category == selectedCategory
+            let matchesCategory: Bool
+            if selectedCategory == "All" {
+                matchesCategory = true
+            } else if onlyFavorites {
+                // In "Preferiti" resta visibile anche il Bypass, se previsto.
+                matchesCategory = isFavorite || entry.favoriteKey == nil
+            } else {
+                matchesCategory = entry.category == selectedCategory
+            }
 
             return matchesSearch && matchesCategory
         }
+
+        // Ordine: Bypass (se c'è), poi i preferiti, poi tutto il resto,
+        // mantenendo l'ordine originale dentro ciascun gruppo.
+        var bypass: [FXCatalogEntry] = []
+        var favoriteEntries: [FXCatalogEntry] = []
+        var others: [FXCatalogEntry] = []
+        for entry in matching {
+            if let key = entry.favoriteKey {
+                if favorites.contains(key) {
+                    favoriteEntries.append(entry)
+                } else {
+                    others.append(entry)
+                }
+            } else {
+                bypass.append(entry)
+            }
+        }
+
+        filteredEntries = bypass + favoriteEntries + others
     }
 
     // MARK: - Category detection
@@ -2053,10 +2098,37 @@ struct AUPluginPickerModal: View {
         return "Other"
     }
 
+    // MARK: - Favorite toggle
+
+    /// Stellina per segnare/togliere un preferito. Il Bypass non ha stellina,
+    /// solo uno spazio vuoto per tenere allineate le righe.
+    private func favoriteToggle(_ entry: FXCatalogEntry) -> AnyView {
+        guard let key = entry.favoriteKey else {
+            return AnyView(Color.clear.frame(width: 20, height: 20))
+        }
+
+        let isFavorite = catalog.isFavorite(key)
+
+        return AnyView(
+            Button(action: {
+                self.catalog.toggleFavorite(key)
+            }) {
+                Text(isFavorite ? "★" : "☆")
+                    .font(.system(size: 15))
+                    .foregroundColor(isFavorite ? .yellow : .secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainButtonStyle())
+        )
+    }
+
     // MARK: - Plugin Row
 
     private func pluginRow(_ entry: FXCatalogEntry) -> some View {
         HStack(spacing: 12) {
+            favoriteToggle(entry)
+
             VStack(alignment: .leading, spacing: 4) {
                 Text(entry.name)
                     .font(.system(size: 12, weight: .semibold))
