@@ -954,6 +954,21 @@ class LiveStemBackend: ObservableObject {
     // Gli 8 canali del mixer stem
     @Published var channels: [AudioChannelStrip] = []
     private static let meterTapPointDefaultsKey = "LiveStemPlayer.meterTapPoint"
+    private static let launchControlLEDTemplateDefaultsKey = "LiveStemPlayer.launchControlLEDTemplate"
+    /// Template del Launch Control XL a cui l'app manda i colori dei LED
+    /// (0-7 = User 1-8, 8-15 = Factory 1-8, -1 = LED spenti). Lo sceglie
+    /// l'utente nella GUI e resta salvato; nessun template e' scritto nel codice.
+    @Published var launchControlLEDTemplate: Int = {
+        let stored = UserDefaults.standard.object(forKey: "LiveStemPlayer.launchControlLEDTemplate") as? Int
+        if let value = stored, (0..<16).contains(value) { return value }
+        return -1
+    }() {
+        didSet {
+            guard launchControlLEDTemplate != oldValue else { return }
+            UserDefaults.standard.set(launchControlLEDTemplate, forKey: Self.launchControlLEDTemplateDefaultsKey)
+            syncAllChannelLEDs()
+        }
+    }
     /// Punto di misura dei meter di canale (PRE / POST), ricordato tra un avvio e l'altro.
     @Published var meterTapPoint: MeterTapPoint = MeterTapPoint(
         rawValue: UserDefaults.standard.string(forKey: "LiveStemPlayer.meterTapPoint") ?? ""
@@ -1217,12 +1232,6 @@ class LiveStemBackend: ObservableObject {
         qos: .userInteractive
     )
 
-    /// Template attivo del Launch Control XL a cui sono indirizzati i LED
-    /// (SysEx; 0-7 = User 1-8, 8-15 = Factory 1-8). Nessun template fisso e
-    /// nessuno stato salvato: il controller comunica il template solo quando
-    /// viene cambiato. Finche' non e' noto (nil) i LED vengono mandati a tutti
-    /// i 16 template, cosi' funzionano subito qualunque sia quello attivo.
-    private var midiTemplate: UInt8?
     private var channelStateSubscriptions = Set<AnyCancellable>()
     private let pluginWindowManager = PluginGUIWindowManager()
 
@@ -8373,7 +8382,6 @@ class LiveStemBackend: ObservableObject {
 
         var parsedMessages: [(type: UInt8, number: UInt8, value: UInt8)] = []
         parsedMessages.reserveCapacity(Int(numPackets))
-        var launchControlTemplateChange: UInt8?
 
         for _ in 0..<numPackets {
             let packetLength = Int(packetPtr.pointee.length)
@@ -8381,18 +8389,9 @@ class LiveStemBackend: ObservableObject {
             withUnsafeBytes(of: packetPtr.pointee.data) { rawData in
                 let count = min(packetLength, rawData.count)
                 parseMIDIBytes(rawData, count: count, into: &parsedMessages)
-                if let template = Self.launchControlTemplate(inSysEx: rawData, count: count) {
-                    launchControlTemplateChange = template
-                }
             }
 
             packetPtr = MIDIPacketNext(packetPtr)
-        }
-
-        if let template = launchControlTemplateChange {
-            DispatchQueue.main.async { [weak self] in
-                self?.handleLaunchControlTemplateChanged(template)
-            }
         }
 
         guard !parsedMessages.isEmpty else { return }
@@ -9347,8 +9346,8 @@ class LiveStemBackend: ObservableObject {
             midiDestination = foundDestination
             if changed {
                 print("[MIDI OUT] Connesso a: \(foundName)")
-                if midiTemplate == nil {
-                    print("[MIDI OUT] Template attivo non ancora noto: LED inviati a tutti i template")
+                if launchControlLEDTemplate < 0 {
+                    print("[MIDI OUT] Nessun template LED scelto: LED non aggiornati (sceglilo nella GUI)")
                 }
                 syncAllChannelLEDs()
             }
@@ -9359,68 +9358,24 @@ class LiveStemBackend: ObservableObject {
                 print("[MIDI OUT] Launch Control XL non trovato")
             }
             midiDestination = 0
-            // Alla riconnessione il controller potrebbe essere su un altro template.
-            midiTemplate = nil
         }
-    }
-
-    private static let launchControlTemplateSysExHeader: [UInt8] = [
-        0xF0, 0x00, 0x20, 0x29, 0x02, 0x11, 0x77
-    ]
-
-    /// Riconosce il SysEx che il Launch Control XL invia quando si cambia
-    /// template: F0 00 20 29 02 11 77 <template> F7.
-    private static func launchControlTemplate(
-        inSysEx bytes: UnsafeRawBufferPointer,
-        count: Int
-    ) -> UInt8? {
-        let header = launchControlTemplateSysExHeader
-        var start = 0
-        while start + header.count + 2 <= count {
-            guard bytes[start] == 0xF0 else {
-                start += 1
-                continue
-            }
-            var matches = true
-            for (offset, byte) in header.enumerated() where bytes[start + offset] != byte {
-                matches = false
-                break
-            }
-            if matches {
-                let template = bytes[start + header.count]
-                if template < 16, bytes[start + header.count + 1] == 0xF7 {
-                    return template
-                }
-            }
-            start += 1
-        }
-        return nil
-    }
-
-    private func handleLaunchControlTemplateChanged(_ template: UInt8) {
-        guard template != midiTemplate else { return }
-        print("[MIDI OUT] Launch Control XL: template \(template < 8 ? "User \(template + 1)" : "Factory \(template - 7)") attivo, LED riallineati")
-        midiTemplate = template
-        syncAllChannelLEDs()
     }
 
     private func sendLED(index: UInt8, value: UInt8) {
-        let templates: [UInt8] = midiTemplate.map { [$0] } ?? Array(0..<16)
+        guard (0..<16).contains(launchControlLEDTemplate) else { return }
+        let template = UInt8(launchControlLEDTemplate)
         if Diagnostics.isEnabled {
-            let target = midiTemplate.map { "template \($0)" } ?? "tutti i template"
             let ready = (midiOutputPort != 0 && midiDestination != 0) ? "" : " [NON INVIATO: porta/destinazione assente]"
-            print("[MIDI OUT] LED \(index)=\(value) -> \(target)\(ready)")
+            print("[MIDI OUT] LED \(index)=\(value) -> template \(template)\(ready)")
         }
-        for template in templates {
-            sendSysEx([
-                0xF0, 0x00, 0x20, 0x29,
-                0x02, 0x11, 0x78,
-                template,
-                index,
-                value,
-                0xF7
-            ], logLabel: "LED \(index)")
-        }
+        sendSysEx([
+            0xF0, 0x00, 0x20, 0x29,
+            0x02, 0x11, 0x78,
+            template,
+            index,
+            value,
+            0xF7
+        ], logLabel: "LED \(index)")
     }
 
     private func sendSysEx(_ bytes: [UInt8], logLabel: String = "SysEx") {
@@ -9459,11 +9414,8 @@ class LiveStemBackend: ObservableObject {
                 print("[MIDI ERROR] \(logLabel): \(status)")
             }
 
-            // Il Launch Control XL perde i SysEx se arrivano a raffica (es.
-            // 22 LED x 16 template all'avvio o al caricamento di un pack):
-            // una piccola pausa tra un messaggio e l'altro, sulla coda MIDI
-            // dedicata, li fa arrivare tutti. In diagnostica i print facevano
-            // gia' da pausa, per questo li' funzionava.
+            // Piccola pausa tra un SysEx e l'altro (sulla coda MIDI dedicata)
+            // per non mandarli a raffica al controller, es. i 22 LED all'avvio.
             usleep(Self.sysExSpacingMicroseconds)
         }
     }
