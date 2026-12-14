@@ -1757,6 +1757,7 @@ class LiveStemBackend: ObservableObject {
             channel.eqNode,
             channel.muteGateMixer,
             channel.faderMixerNode,
+            channel.filterNode,
             channel.aux1SendNode,
             channel.aux2SendNode
         ]
@@ -1874,7 +1875,14 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
-        // Fader Volume -> Main + AUX1/AUX2 (dopo Insert FX e dopo il mute).
+        // Fader Volume -> Filtro live -> Main + AUX1/AUX2.
+        // Il filtro (Row 3) sta dopo l'Insert Pad FX: filtra anche la coda del PAD.
+        engine.connect(
+            channel.faderMixerNode,
+            to: channel.filterNode,
+            format: stereoFormat
+        )
+
         let mainMixerBus = AVAudioNodeBus(channel.index)
         var faderDestinations = [
             AVAudioConnectionPoint(
@@ -1908,7 +1916,7 @@ class LiveStemBackend: ObservableObject {
         }
 
         engine.connect(
-            channel.faderMixerNode,
+            channel.filterNode,
             to: faderDestinations,
             fromBus: 0,
             format: stereoFormat
@@ -2027,6 +2035,7 @@ class LiveStemBackend: ObservableObject {
                 channel.eqNode,
                 channel.muteGateMixer,
                 channel.faderMixerNode,
+                channel.filterNode,
                 channel.aux1SendNode,
                 channel.aux2SendNode
             ]
@@ -2078,6 +2087,7 @@ class LiveStemBackend: ObservableObject {
                 engine.disconnectNodeOutput(channel.insertDryAdapter)
             }
             engine.disconnectNodeOutput(channel.faderMixerNode)
+            engine.disconnectNodeOutput(channel.filterNode)
             engine.disconnectNodeOutput(channel.aux1SendNode)
             engine.disconnectNodeOutput(channel.aux2SendNode)
         }
@@ -3632,6 +3642,7 @@ class LiveStemBackend: ObservableObject {
             channel.eqNode,
             channel.muteGateMixer,
             channel.faderMixerNode,
+            channel.filterNode,
             channel.aux1SendNode,
             channel.aux2SendNode
         ]
@@ -3707,8 +3718,14 @@ class LiveStemBackend: ObservableObject {
             }
         }
 
+        guard engine.outputConnectionPoints(for: channel.faderMixerNode, outputBus: 0)
+            .contains(where: { $0.node === channel.filterNode }) else {
+            return false
+        }
+
+        // Le uscite verso Main/AUX partono dal filtro live (dopo il fader).
         let faderOutputs = engine.outputConnectionPoints(
-            for: channel.faderMixerNode,
+            for: channel.filterNode,
             outputBus: 0
         )
 
