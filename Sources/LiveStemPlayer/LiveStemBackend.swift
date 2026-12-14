@@ -8271,6 +8271,7 @@ class LiveStemBackend: ObservableObject {
         ) { [weak self] notification in
             if notification.pointee.messageID == .msgSetupChanged {
                 DispatchQueue.main.async {
+                    print("[MIDI OUT] Setup MIDI cambiato: ricontrollo porte")
                     self?.connectAllMIDISources()
                     self?.refreshMIDIDestination()
                 }
@@ -9405,6 +9406,11 @@ class LiveStemBackend: ObservableObject {
 
     private func sendLED(index: UInt8, value: UInt8) {
         let templates: [UInt8] = midiTemplate.map { [$0] } ?? Array(0..<16)
+        if Diagnostics.isEnabled {
+            let target = midiTemplate.map { "template \($0)" } ?? "tutti i template"
+            let ready = (midiOutputPort != 0 && midiDestination != 0) ? "" : " [NON INVIATO: porta/destinazione assente]"
+            print("[MIDI OUT] LED \(index)=\(value) -> \(target)\(ready)")
+        }
         for template in templates {
             sendSysEx([
                 0xF0, 0x00, 0x20, 0x29,
