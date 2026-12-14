@@ -1221,7 +1221,8 @@ class LiveStemBackend: ObservableObject {
     /// (SysEx; 0-7 = User 1-8, 8-15 = Factory 1-8). Nessun template fisso e
     /// nessuno stato salvato: il controller comunica il template solo quando
     /// viene cambiato. Finche' non e' noto (nil) i LED vengono mandati a tutti
-    /// i 16 template, cosi' funzionano subito qualunque sia quello attivo.
+    /// gli 8 template User (non ai Factory, per non saturare il controller):
+    /// cosi' funzionano subito su qualunque template User attivo.
     private var midiTemplate: UInt8?
     private var channelStateSubscriptions = Set<AnyCancellable>()
     private let pluginWindowManager = PluginGUIWindowManager()
@@ -9348,7 +9349,7 @@ class LiveStemBackend: ObservableObject {
             if changed {
                 print("[MIDI OUT] Connesso a: \(foundName)")
                 if midiTemplate == nil {
-                    print("[MIDI OUT] Template attivo non ancora noto: LED inviati a tutti i template")
+                    print("[MIDI OUT] Template attivo non ancora noto: LED inviati a tutti i template User")
                 }
                 syncAllChannelLEDs()
             }
@@ -9405,9 +9406,9 @@ class LiveStemBackend: ObservableObject {
     }
 
     private func sendLED(index: UInt8, value: UInt8) {
-        let templates: [UInt8] = midiTemplate.map { [$0] } ?? Array(0..<16)
+        let templates: [UInt8] = midiTemplate.map { [$0] } ?? Array(0..<8)
         if Diagnostics.isEnabled {
-            let target = midiTemplate.map { "template \($0)" } ?? "tutti i template"
+            let target = midiTemplate.map { "template \($0)" } ?? "tutti i template User"
             let ready = (midiOutputPort != 0 && midiDestination != 0) ? "" : " [NON INVIATO: porta/destinazione assente]"
             print("[MIDI OUT] LED \(index)=\(value) -> \(target)\(ready)")
         }
@@ -9460,7 +9461,7 @@ class LiveStemBackend: ObservableObject {
             }
 
             // Il Launch Control XL perde i SysEx se arrivano a raffica (es.
-            // 22 LED x 16 template all'avvio o al caricamento di un pack):
+            // 22 LED x 8 template all'avvio o al caricamento di un pack):
             // una piccola pausa tra un messaggio e l'altro, sulla coda MIDI
             // dedicata, li fa arrivare tutti. In diagnostica i print facevano
             // gia' da pausa, per questo li' funzionava.
@@ -9468,7 +9469,7 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
-    private static let sysExSpacingMicroseconds: useconds_t = 1_500
+    private static let sysExSpacingMicroseconds: useconds_t = 3_000
 
     private func updateChannelLEDs(_ channel: AudioChannelStrip) {
         updateMuteLED(
