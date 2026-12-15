@@ -119,14 +119,14 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
     let player = AVAudioPlayerNode()
     let eqNode = AVAudioUnitEQ(numberOfBands: 4)
-    /// Solo CH7/CH8 (ritorni AUX): Gain in ingresso alla strip, separato
-    /// dall'EQ. Catena dei ritorni:
-    /// send AUX -> Gain -> Mute -> Filtro -> FX AUX -> EQ -> (PAD) -> Volume.
+    /// Solo CH7 (ritorno AUX1): Gain in ingresso alla strip, separato
+    /// dall'EQ. Catena di CH7:
+    /// send AUX1 -> Gain -> Mute -> Filtro -> FX1 -> EQ -> (PAD) -> Volume.
     let returnGainNode = AVAudioUnitEQ(numberOfBands: 1)
 
-    /// true per CH7/CH8: il segnale arriva dalle mandate AUX, l'effetto AUX
-    /// sta dentro la strip (fra filtro ed EQ).
-    var isAuxReturn: Bool { index >= 6 }
+    /// true solo per CH7: l'effetto AUX1 sta dentro la strip (fra filtro ed EQ).
+    /// CH8 resta col routing classico: FX2 -> EQ -> Mute -> PAD -> Volume -> Filtro.
+    var hasAuxFXInStrip: Bool { index == 6 }
 
     // Pre-Insert FX seriale in alto (post-EQ, pre-MuteGate, incluso nel freeze)
     let preInsertInputAdapter = AVAudioMixerNode()
@@ -743,12 +743,20 @@ class AudioChannelStrip: ObservableObject, Identifiable {
             if index < 6 {
                 return player
             }
-            // CH7/CH8: somma delle mandate AUX che entra nella strip (prima del Gain).
-            if let engine = returnGainNode.engine,
-               let source = engine.inputConnectionPoint(for: returnGainNode, inputBus: 0)?.node {
+            // CH7: somma delle mandate AUX1 che entra nella strip (prima del Gain).
+            if hasAuxFXInStrip {
+                if let engine = returnGainNode.engine,
+                   let source = engine.inputConnectionPoint(for: returnGainNode, inputBus: 0)?.node {
+                    return source
+                }
+                return returnGainNode
+            }
+            // CH8: nodo che alimenta la strip (ritorno FX2).
+            if let engine = eqNode.engine,
+               let source = engine.inputConnectionPoint(for: eqNode, inputBus: 0)?.node {
                 return source
             }
-            return returnGainNode
+            return eqNode
         case .post:
             // Dopo Gain + EQ + Pre-Insert (+ Insert Pad FX se presente), prima del fader.
             // Con il PAD OFF il segnale passa dal ramo dry (il wet e' a zero).
@@ -760,8 +768,8 @@ class AudioChannelStrip: ObservableObject, Identifiable {
                     return insertDryAdapter
                 }
             }
-            if isAuxReturn {
-                // CH7/CH8: dopo FX AUX + EQ (+ Pre-Insert), prima del fader.
+            if hasAuxFXInStrip {
+                // CH7: dopo FX1 + EQ (+ Pre-Insert), prima del fader.
                 if preInsertFXNode != nil, preInsertOutputAdapter.engine != nil {
                     return preInsertOutputAdapter
                 }
@@ -1040,13 +1048,13 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         hf.gain = 0.0
         hf.bypass = true
 
-        // Gain dei ritorni AUX (CH7/CH8): solo globalGain, banda sempre spenta.
+        // Gain del ritorno AUX1 (CH7): solo globalGain, banda sempre spenta.
         returnGainNode.bypass = true
         returnGainNode.globalGain = 0.0
         returnGainNode.bands[0].bypass = true
 
         // Filter live DJ (Row 3 MIDI): nodo dedicato dopo l'Insert Pad FX
-        // (CH1-6) o prima dell'effetto AUX (CH7/CH8).
+        // (CH1-6, CH8) o prima dell'effetto AUX1 (CH7).
         filterNode.bypass = true
         filterNode.globalGain = 0.0
         filterNode.bands[0].bypass = true
@@ -1080,8 +1088,8 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
         // Unity gain a 0 dB sul Gain knob (sempre live).
         let clampedGain = Float(max(-12.0, min(12.0, gainValue)))
-        if isAuxReturn {
-            // CH7/CH8: il Gain sta prima dell'effetto AUX, l'EQ dopo.
+        if hasAuxFXInStrip {
+            // CH7: il Gain sta prima dell'effetto AUX, l'EQ dopo.
             eqNode.globalGain = 0.0
             returnGainNode.globalGain = clampedGain
             let gainBypass = abs(gainValue) < 0.01
@@ -1103,7 +1111,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
             abs(hmfGainDB) >= 0.01 ||
             abs(hfGainDB) >= 0.01
         )
-        let hasActiveGain = !isAuxReturn && abs(gainValue) >= 0.01
+        let hasActiveGain = !hasAuxFXInStrip && abs(gainValue) >= 0.01
         let targetBypass = !(hasActiveStudioBand || hasActiveGain)
         if eqNode.bypass != targetBypass {
             eqNode.bypass = targetBypass
