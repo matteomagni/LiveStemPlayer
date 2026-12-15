@@ -523,7 +523,17 @@ class LiveStemBackend: ObservableObject {
     )!
 
     // Gli 8 canali del mixer stem
-    @Published var channels: [AudioChannelStrip] = []
+    @Published var channels: [AudioChannelStrip] = [] {
+        didSet {
+            midiFaderStripsLock.lock()
+            midiFaderStrips = channels
+            midiFaderStripsLock.unlock()
+        }
+    }
+    /// Copia dei canali leggibile dal thread CoreMIDI, per applicare il
+    /// volume dei fader senza passare dal main thread.
+    private let midiFaderStripsLock = NSLock()
+    private var midiFaderStrips: [AudioChannelStrip] = []
     private static let meterTapPointDefaultsKey = "LiveStemPlayer.meterTapPoint"
     private static let launchControlLEDTemplateDefaultsKey = "LiveStemPlayer.launchControlLEDTemplate"
     /// Template del Launch Control XL a cui l'app manda i colori dei LED
@@ -1233,12 +1243,22 @@ class LiveStemBackend: ObservableObject {
         ) { [weak self] _ in
             guard let self = self else { return }
 
-            for channel in self.channels {
-                channel.flushPendingUIPublishIfNeeded()
+            // In Live Set la GUI e' secondaria (durante il mix non si guarda):
+            // knob/fader a schermo a ~15 Hz invece di 30, meter a ~7.5 Hz
+            // invece di 15. Meno lavoro sul main thread = piu' margine per
+            // audio e MIDI. In Prepare resta tutto com'era.
+            let isLiveSet = self.operatingMode == .liveSet
+            self.uiTimerTickCounter &+= 1
+            let tick = self.uiTimerTickCounter
+
+            if !isLiveSet || (tick & 1) == 0 {
+                for channel in self.channels {
+                    channel.flushPendingUIPublishIfNeeded()
+                }
             }
 
-            self.uiTimerTickCounter &+= 1
-            guard (self.uiTimerTickCounter & 1) == 0 else {
+            let meterTickMask = isLiveSet ? 3 : 1
+            guard (tick & meterTickMask) == 0 else {
                 return
             }
 
@@ -1247,13 +1267,17 @@ class LiveStemBackend: ObservableObject {
                 let dtMs = HostTimeClock.milliseconds(from: self.lastMeterTimerTicks, to: tickStart)
                 // Main thread in ritardo (anche per il rendering SwiftUI dei
                 // meter, che avviene dopo il tick): rallenta i meter.
-                if dtMs >= 120.0 {
+                // Soglie relative all'intervallo atteso (66.7 ms in
+                // Prepare, 133 ms in Live Set).
+                let expectedMs = isLiveSet ? 133.3 : 66.7
+                if dtMs >= expectedMs + 53.0 {
                     self.meterSkipTicks = max(self.meterSkipTicks, 2)
                 }
-                if dtMs >= 250.0 {
+                if dtMs >= expectedMs + 183.0 {
                     PerfLogger.shared.log(String(
-                        format: "[LAG TIMER] meterTimer ritardo=%.1f ms (atteso ~66.7ms, contesto: %@)",
+                        format: "[LAG TIMER] meterTimer ritardo=%.1f ms (atteso ~%.1fms, contesto: %@)",
                         dtMs,
+                        expectedMs,
                         PerfLogger.shared.currentContext
                     ))
                 }
@@ -8150,6 +8174,33 @@ class LiveStemBackend: ObservableObject {
 
         guard !parsedMessages.isEmpty else { return }
 
+        // Priorita' all'audio: fader (CC 77-84) e mandate AUX dei CH1-7
+        // (AUX2 = CC 13-19, AUX1 = CC 29-35) vengono applicati subito, qui sul
+        // thread CoreMIDI. Il main thread (drain qui sotto) aggiorna solo la
+        // UI, quando ha tempo: una GUI lenta non ritarda piu' l'audio.
+        midiFaderStripsLock.lock()
+        let faderStrips = midiFaderStrips
+        midiFaderStripsLock.unlock()
+        for msg in parsedMessages where msg.type == 0xB0 {
+            let norm = Double(msg.value) / 127.0
+            switch msg.number {
+            case 77...84:
+                let ch = Int(msg.number) - 77
+                guard ch < faderStrips.count else { continue }
+                faderStrips[ch].applyFaderAudioFromMIDIThread(Float(norm))
+            case 13...20:
+                let ch = Int(msg.number) - 13
+                guard ch < faderStrips.count else { continue }
+                faderStrips[ch].applyAuxSendAudioFromMIDIThread(aux: 2, value: norm * 100.0)
+            case 29...36:
+                let ch = Int(msg.number) - 29
+                guard ch < faderStrips.count else { continue }
+                faderStrips[ch].applyAuxSendAudioFromMIDIThread(aux: 1, value: norm * 100.0)
+            default:
+                continue
+            }
+        }
+
         var shouldScheduleDrain = false
         midiPendingLock.lock()
         if pendingMIDIFirstArrivalTicks == 0 {
@@ -8338,14 +8389,22 @@ class LiveStemBackend: ObservableObject {
 
             if let ch = row1Aux2CC.firstIndex(of: number),
                ch < channels.count {
-                channels[ch].setAux2FromMIDI(norm * 100.0)
+                channels[ch].setAux2FromMIDI(
+                    norm * 100.0,
+                    audioAlreadyApplied: channels[ch].canApplyAuxSendFromMIDIThread
+                )
                 return
             }
 
             if let ch = row2Aux1CC.firstIndex(of: number),
                ch < channels.count {
                 let maxVal = (ch == 7) ? 1000.0 : 100.0
-                channels[ch].setAux1FromMIDI(norm * maxVal)
+                // CH1-7: volume della mandata gia' applicato sul thread
+                // CoreMIDI. CH8 (J37) resta applicato qui.
+                channels[ch].setAux1FromMIDI(
+                    norm * maxVal,
+                    audioAlreadyApplied: channels[ch].canApplyAuxSendFromMIDIThread
+                )
                 return
             }
 
@@ -8357,7 +8416,9 @@ class LiveStemBackend: ObservableObject {
 
             if let ch = faderCC.firstIndex(of: number),
                ch < channels.count {
-                channels[ch].setFaderFromMIDI(Float(norm))
+                // Il volume audio l'ha gia' applicato handleMIDIPacketList
+                // sul thread CoreMIDI: qui si aggiorna solo il modello/UI.
+                channels[ch].setFaderFromMIDI(Float(norm), audioAlreadyApplied: true)
                 return
             }
 
