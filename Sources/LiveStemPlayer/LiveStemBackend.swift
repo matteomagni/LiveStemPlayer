@@ -492,435 +492,6 @@ private final class PluginGUIWindowManager {
     }
 }
 
-// MARK: - Audio Feedback Bridge
-
-private final class AudioFeedbackBridge {
-
-    private let format: AVAudioFormat
-
-    private let capacity = 32768
-    private let mask: UInt32 = 32767
-    private let minimumDelayFrames: UInt32 = 1024
-    private let maxBufferedFrames: UInt32 = 6144
-
-    private let leftBuffer: UnsafeMutablePointer<Float>
-    private let rightBuffer: UnsafeMutablePointer<Float>
-
-    private let writeIndex = AtomicInt32Box(0)
-    private let readIndex = AtomicInt32Box(0)
-
-    // Telemetria lock-free (safe su thread real-time audio)
-    private let captureOverrunCount = AtomicInt32Box()
-    private let renderUnderrunCount = AtomicInt32Box()
-    private let renderSkipCount = AtomicInt32Box()
-    private let renderSkippedFrames = AtomicInt32Box()
-    private let softLimitHitCount = AtomicInt32Box()
-    private let nonFiniteHitCount = AtomicInt32Box()
-    private let maxCaptureUs = AtomicInt32Box()
-    private let maxRenderUs = AtomicInt32Box()
-    private let slowCaptureCount = AtomicInt32Box()
-    private let slowRenderCount = AtomicInt32Box()
-    private let renderJitterCount = AtomicInt32Box()
-    private let maxRenderGapMsTenths = AtomicInt32Box()
-    private let lastBufferedFrames = AtomicInt32Box()
-    private let activeSignalFlag = AtomicInt32Box()
-    private let resetGeneration = AtomicInt32Box(1)
-
-    private var captureSeenResetGen: Int32 = 0
-    private var silentCaptureFrames: Int = 0
-    private var renderSeenResetGen: Int32 = 0
-    private var lastRenderStartTicks: UInt64 = 0
-    private var lastReportTicks: UInt64 = 0
-
-    lazy var sourceNode: AVAudioSourceNode = {
-        AVAudioSourceNode(format: self.format) {
-            [weak self] isSilence, _, frameCount, outputData in
-
-            guard let self = self else {
-                let buffers = UnsafeMutableAudioBufferListPointer(outputData)
-                for buffer in buffers {
-                    if let data = buffer.mData {
-                        memset(data, 0, Int(buffer.mDataByteSize))
-                    }
-                }
-                isSilence.pointee = true
-                return noErr
-            }
-
-            return self.render(
-                isSilence: isSilence,
-                frameCount: frameCount,
-                outputData: outputData
-            )
-        }
-    }()
-
-    lazy var sinkNode: AVAudioSinkNode = {
-        AVAudioSinkNode {
-            [weak self] _, frameCount, inputData in
-
-            guard let self = self else { return noErr }
-
-            return self.capture(
-                frameCount: frameCount,
-                inputData: inputData
-            )
-        }
-    }()
-
-    init(format: AVAudioFormat) {
-        self.format = format
-
-        leftBuffer = UnsafeMutablePointer<Float>.allocate(
-            capacity: capacity
-        )
-
-        rightBuffer = UnsafeMutablePointer<Float>.allocate(
-            capacity: capacity
-        )
-
-        leftBuffer.initialize(
-            repeating: 0,
-            count: capacity
-        )
-
-        rightBuffer.initialize(
-            repeating: 0,
-            count: capacity
-        )
-
-        let byteCount = capacity * MemoryLayout<Float>.size
-        _ = mlock(leftBuffer, byteCount)
-        _ = mlock(rightBuffer, byteCount)
-    }
-
-    deinit {
-        let byteCount = capacity * MemoryLayout<Float>.size
-        _ = munlock(leftBuffer, byteCount)
-        _ = munlock(rightBuffer, byteCount)
-
-        leftBuffer.deinitialize(count: capacity)
-        rightBuffer.deinitialize(count: capacity)
-
-        leftBuffer.deallocate()
-        rightBuffer.deallocate()
-    }
-
-    func reset() {
-        writeIndex.store(0)
-        readIndex.store(0)
-
-        let byteCount = capacity * MemoryLayout<Float>.size
-        memset(leftBuffer, 0, byteCount)
-        memset(rightBuffer, 0, byteCount)
-
-        let nextGen = resetGeneration.load() &+ 1
-        resetGeneration.store(nextGen == 0 ? 1 : nextGen)
-        activeSignalFlag.store(0)
-        lastBufferedFrames.store(0)
-        _ = captureOverrunCount.exchangeZero()
-        _ = renderUnderrunCount.exchangeZero()
-        _ = renderSkipCount.exchangeZero()
-        _ = renderSkippedFrames.exchangeZero()
-        _ = softLimitHitCount.exchangeZero()
-        _ = nonFiniteHitCount.exchangeZero()
-        _ = maxCaptureUs.exchangeZero()
-        _ = maxRenderUs.exchangeZero()
-        _ = slowCaptureCount.exchangeZero()
-        _ = slowRenderCount.exchangeZero()
-        _ = renderJitterCount.exchangeZero()
-        _ = maxRenderGapMsTenths.exchangeZero()
-    }
-
-    func flushDiagnosticsIfNeeded(nowTicks: UInt64 = HostTimeClock.nowTicks()) {
-        let sinceLastMs = lastReportTicks == 0 ? 1000.0 : HostTimeClock.milliseconds(from: lastReportTicks, to: nowTicks)
-        guard sinceLastMs >= 450.0 else { return }
-
-        let overruns = captureOverrunCount.exchangeZero()
-        let underruns = renderUnderrunCount.exchangeZero()
-        let skips = renderSkipCount.exchangeZero()
-        let skippedFrames = renderSkippedFrames.exchangeZero()
-        let softLimits = softLimitHitCount.exchangeZero()
-        let nonFinites = nonFiniteHitCount.exchangeZero()
-        let capUs = maxCaptureUs.exchangeZero()
-        let renUs = maxRenderUs.exchangeZero()
-        let slowCap = slowCaptureCount.exchangeZero()
-        let slowRen = slowRenderCount.exchangeZero()
-        let jitters = renderJitterCount.exchangeZero()
-        let maxGapMs = Double(maxRenderGapMsTenths.exchangeZero()) / 10.0
-        let bufFrames = lastBufferedFrames.load()
-
-        let hasAnomaly = overruns > 0 ||
-            underruns > 0 ||
-            skips > 0 ||
-            softLimits > 0 ||
-            nonFinites > 0 ||
-            slowCap > 0 ||
-            slowRen > 0 ||
-            jitters > 0
-
-        guard hasAnomaly else { return }
-        lastReportTicks = nowTicks
-
-        PerfLogger.shared.log(String(
-            format: "[GLITCH FEEDBACK] underrun=%d overrun=%d skip=%d(%d fr) buf=%d/%d softLimit=%d nan=%d maxRT(cap=%dus,ren=%dus slow=%d/%d) jitter=%d(max=%.1fms)",
-            underruns,
-            overruns,
-            skips,
-            skippedFrames,
-            bufFrames,
-            maxBufferedFrames,
-            softLimits,
-            nonFinites,
-            capUs,
-            renUs,
-            slowCap,
-            slowRen,
-            jitters,
-            maxGapMs
-        ))
-    }
-
-    @inline(__always)
-    private func sanitizeAndSoftLimit(_ sample: Float) -> Float {
-        guard sample.isFinite else {
-            nonFiniteHitCount.increment()
-            return 0.0
-        }
-
-        let absVal = abs(sample)
-        let threshold: Float = 0.7
-        if absVal <= threshold {
-            return sample
-        }
-
-        softLimitHitCount.increment()
-        let headroom: Float = 0.28
-        let compressed = threshold + headroom * tanhf((absVal - threshold) / headroom)
-        return sample >= 0.0 ? compressed : -compressed
-    }
-
-    private func capture(
-        frameCount: AVAudioFrameCount,
-        inputData: UnsafePointer<AudioBufferList>
-    ) -> OSStatus {
-        let startTicks = HostTimeClock.nowTicks()
-        let gen = resetGeneration.load()
-        if gen != captureSeenResetGen {
-            captureSeenResetGen = gen
-            silentCaptureFrames = 0
-        }
-
-        let buffers = UnsafeMutableAudioBufferListPointer(
-            UnsafeMutablePointer(mutating: inputData)
-        )
-
-        guard buffers.count >= 2,
-              let leftData = buffers[0].mData,
-              let rightData = buffers[1].mData else {
-            return noErr
-        }
-
-        let floatSize = MemoryLayout<Float>.size
-        let safeFrames = min(
-            Int(frameCount),
-            min(
-                Int(buffers[0].mDataByteSize) / floatSize,
-                Int(buffers[1].mDataByteSize) / floatSize
-            )
-        )
-
-        guard safeFrames > 0 else { return noErr }
-
-        let leftInput = leftData.assumingMemoryBound(to: Float.self)
-        let rightInput = rightData.assumingMemoryBound(to: Float.self)
-
-        var nextWrite = writeIndex.load()
-        let currentRead = readIndex.load()
-        var sawAudioInBuffer = false
-        var overrunOccurred = false
-
-        for frame in 0..<safeFrames {
-            let usedFrames =
-                UInt32(bitPattern: nextWrite) &- UInt32(bitPattern: currentRead)
-
-            if usedFrames >= UInt32(capacity) {
-                overrunOccurred = true
-                break
-            }
-
-            let position = Int(
-                UInt32(bitPattern: nextWrite) & mask
-            )
-
-            let rawL = leftInput[frame]
-            let rawR = rightInput[frame]
-            if (rawL.isFinite && abs(rawL) > 0.0001) || (rawR.isFinite && abs(rawR) > 0.0001) {
-                sawAudioInBuffer = true
-            }
-
-            leftBuffer[position] = sanitizeAndSoftLimit(rawL)
-            rightBuffer[position] = sanitizeAndSoftLimit(rawR)
-
-            nextWrite = nextWrite &+ 1
-        }
-
-        writeIndex.store(nextWrite)
-
-        if overrunOccurred {
-            captureOverrunCount.increment()
-        }
-
-        if sawAudioInBuffer {
-            silentCaptureFrames = 0
-            activeSignalFlag.store(1)
-        } else {
-            silentCaptureFrames += safeFrames
-            if silentCaptureFrames >= 88200 {
-                activeSignalFlag.store(0)
-            }
-        }
-
-        let elapsedUs = Int32(min(Double(Int32.max - 1), HostTimeClock.microseconds(from: startTicks)))
-        maxCaptureUs.updateMax(elapsedUs)
-        if elapsedUs >= 2000 {
-            slowCaptureCount.increment()
-        }
-
-        return noErr
-    }
-
-    private func render(
-        isSilence: UnsafeMutablePointer<ObjCBool>,
-        frameCount: AVAudioFrameCount,
-        outputData: UnsafeMutablePointer<AudioBufferList>
-    ) -> OSStatus {
-        let startTicks = HostTimeClock.nowTicks()
-        let gen = resetGeneration.load()
-        if gen != renderSeenResetGen {
-            renderSeenResetGen = gen
-            lastRenderStartTicks = 0
-        }
-
-        let buffers = UnsafeMutableAudioBufferListPointer(outputData)
-
-        guard buffers.count >= 2,
-              let leftData = buffers[0].mData,
-              let rightData = buffers[1].mData else {
-            for buffer in buffers {
-                if let data = buffer.mData {
-                    memset(data, 0, Int(buffer.mDataByteSize))
-                }
-            }
-            isSilence.pointee = true
-            return noErr
-        }
-
-        let floatSize = MemoryLayout<Float>.size
-        let safeFrames = min(
-            Int(frameCount),
-            min(
-                Int(buffers[0].mDataByteSize) / floatSize,
-                Int(buffers[1].mDataByteSize) / floatSize
-            )
-        )
-
-        guard safeFrames > 0 else {
-            for buffer in buffers {
-                if let data = buffer.mData {
-                    memset(data, 0, Int(buffer.mDataByteSize))
-                }
-            }
-            isSilence.pointee = true
-            return noErr
-        }
-
-        if lastRenderStartTicks != 0 && format.sampleRate > 0 {
-            let actualMs = HostTimeClock.milliseconds(from: lastRenderStartTicks, to: startTicks)
-            let expectedMs = (Double(safeFrames) / format.sampleRate) * 1000.0
-            let thresholdMs = max(expectedMs * 1.9, expectedMs + 15.0)
-            if actualMs > thresholdMs {
-                renderJitterCount.increment()
-                let tenths = Int32(min(Double(Int32.max - 1), actualMs * 10.0))
-                maxRenderGapMsTenths.updateMax(tenths)
-            }
-        }
-        lastRenderStartTicks = startTicks
-
-        let leftOutput = leftData.assumingMemoryBound(to: Float.self)
-        let rightOutput = rightData.assumingMemoryBound(to: Float.self)
-
-        var nextRead = readIndex.load()
-        let currentWrite = writeIndex.load()
-
-        let rawAvailable =
-            UInt32(bitPattern: currentWrite) &- UInt32(bitPattern: nextRead)
-        var availableFrames = min(UInt32(capacity), rawAvailable)
-
-        let targetKeep = min(
-            maxBufferedFrames,
-            minimumDelayFrames + UInt32(safeFrames)
-        )
-        if availableFrames > maxBufferedFrames,
-           availableFrames > targetKeep {
-            let skipFrames = availableFrames - targetKeep
-            nextRead = nextRead &+ Int32(bitPattern: skipFrames)
-            availableFrames -= skipFrames
-            renderSkipCount.increment()
-            renderSkippedFrames.add(Int32(min(UInt32(Int32.max - 1), skipFrames)))
-        }
-
-        lastBufferedFrames.store(Int32(min(UInt32(Int32.max - 1), availableFrames)))
-
-        let readableFrames = availableFrames > minimumDelayFrames
-            ? availableFrames - minimumDelayFrames
-            : 0
-
-        let framesToRead = min(
-            UInt32(safeFrames),
-            readableFrames
-        )
-
-        if Int(framesToRead) < safeFrames && activeSignalFlag.load() == 1 {
-            renderUnderrunCount.increment()
-        }
-
-        let copyCount = Int(framesToRead)
-        for frame in 0..<copyCount {
-            let position = Int(
-                UInt32(bitPattern: nextRead) & mask
-            )
-
-            let leftSample = leftBuffer[position]
-            let rightSample = rightBuffer[position]
-            leftOutput[frame] = leftSample.isFinite ? leftSample : 0.0
-            rightOutput[frame] = rightSample.isFinite ? rightSample : 0.0
-
-            nextRead = nextRead &+ 1
-        }
-
-        if copyCount < safeFrames {
-            let zeroBytes = (safeFrames - copyCount) * floatSize
-            memset(leftOutput.advanced(by: copyCount), 0, zeroBytes)
-            memset(rightOutput.advanced(by: copyCount), 0, zeroBytes)
-        }
-
-        if copyCount > 0 {
-            readIndex.store(nextRead)
-        }
-
-        isSilence.pointee = ObjCBool(framesToRead == 0)
-
-        let elapsedUs = Int32(min(Double(Int32.max - 1), HostTimeClock.microseconds(from: startTicks)))
-        maxRenderUs.updateMax(elapsedUs)
-        if elapsedUs >= 2000 {
-            slowRenderCount.increment()
-        }
-
-        return noErr
-    }
-}
-
 // MARK: - AUX Effect Type
 
 enum AuxEffectType: String, CaseIterable, Identifiable {
@@ -1169,12 +740,6 @@ class LiveStemBackend: ObservableObject {
 
     let masterLeftMeter: ChannelMeterModel
     let masterRightMeter: ChannelMeterModel
-
-    // Bridge per il feedback incrociato.
-    // CH7 -> AUX2
-    private lazy var ch7Feedback = AudioFeedbackBridge(
-        format: stereoFormat
-    )
 
     private var aux2TimeParameter: AUParameter?
     private var aux2FeedbackParameter: AUParameter?
@@ -1705,7 +1270,6 @@ class LiveStemBackend: ObservableObject {
             }
 
             self.masterTapGlitchTracker.flushAndLogIfNeeded(nowTicks: tickStart)
-            self.ch7Feedback.flushDiagnosticsIfNeeded(nowTicks: tickStart)
 
             let execMs = HostTimeClock.milliseconds(from: tickStart)
             if execMs >= 8.0 {
@@ -1987,15 +1551,11 @@ class LiveStemBackend: ObservableObject {
             )
 
         } else if channel.index == 6 {
-            // CH7 -> sink -> source -> AUX2.
+            // CH7 (ritorno FX1) -> AUX2, collegamento diretto: il grafo resta
+            // aciclico (AUX2 rientra in CH8, che non ha mandate), quindi non
+            // serve piu' il bridge sink/source (ritardo, underrun, soft-limit).
             engine.connect(
                 channel.aux2SendNode,
-                to: ch7Feedback.sinkNode,
-                format: stereoFormat
-            )
-
-            engine.connect(
-                ch7Feedback.sourceNode,
                 to: aux2FXMixer,
                 format: stereoFormat
             )
@@ -2047,10 +1607,7 @@ class LiveStemBackend: ObservableObject {
             aux2FXMixer,
             aux2FXNode,
             aux2PluginInputAdapter,
-            aux2PluginOutputAdapter,
-
-            ch7Feedback.sinkNode,
-            ch7Feedback.sourceNode
+            aux2PluginOutputAdapter
         ]
 
         if let masterNode = masterFXNode {
@@ -2156,9 +1713,6 @@ class LiveStemBackend: ObservableObject {
                 engine.disconnectNodeOutput(node)
             }
         }
-
-        // Elimina eventuali campioni residui del feedback precedente.
-        ch7Feedback.reset()
 
         // 5. MASTER OUTPUT: MainMixerNode -> (Master FX ->) masterPostFXMixer -> OutputNode.
         if let masterNode = masterFXNode {
@@ -3873,16 +3427,6 @@ class LiveStemBackend: ObservableObject {
                 outputBus: 0
             )
             guard sendOutputs.contains(where: {
-                $0.node === ch7Feedback.sinkNode
-            }) else {
-                return false
-            }
-
-            let feedbackOutputs = engine.outputConnectionPoints(
-                for: ch7Feedback.sourceNode,
-                outputBus: 0
-            )
-            guard feedbackOutputs.contains(where: {
                 $0.node === aux2FXMixer
             }) else {
                 return false
