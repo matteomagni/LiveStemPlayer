@@ -523,7 +523,17 @@ class LiveStemBackend: ObservableObject {
     )!
 
     // Gli 8 canali del mixer stem
-    @Published var channels: [AudioChannelStrip] = []
+    @Published var channels: [AudioChannelStrip] = [] {
+        didSet {
+            midiFaderStripsLock.lock()
+            midiFaderStrips = channels
+            midiFaderStripsLock.unlock()
+        }
+    }
+    /// Copia dei canali leggibile dal thread CoreMIDI, per applicare il
+    /// volume dei fader senza passare dal main thread.
+    private let midiFaderStripsLock = NSLock()
+    private var midiFaderStrips: [AudioChannelStrip] = []
     private static let meterTapPointDefaultsKey = "LiveStemPlayer.meterTapPoint"
     private static let launchControlLEDTemplateDefaultsKey = "LiveStemPlayer.launchControlLEDTemplate"
     /// Template del Launch Control XL a cui l'app manda i colori dei LED
@@ -8150,6 +8160,18 @@ class LiveStemBackend: ObservableObject {
 
         guard !parsedMessages.isEmpty else { return }
 
+        // Fader (CC 77-84): volume audio applicato subito, qui sul thread
+        // CoreMIDI. Il main thread (drain qui sotto) aggiorna solo la UI.
+        midiFaderStripsLock.lock()
+        let faderStrips = midiFaderStrips
+        midiFaderStripsLock.unlock()
+        for msg in parsedMessages where msg.type == 0xB0 {
+            guard (77...84).contains(msg.number) else { continue }
+            let ch = Int(msg.number) - 77
+            guard ch < faderStrips.count else { continue }
+            faderStrips[ch].applyFaderAudioFromMIDIThread(Float(msg.value) / 127.0)
+        }
+
         var shouldScheduleDrain = false
         midiPendingLock.lock()
         if pendingMIDIFirstArrivalTicks == 0 {
@@ -8357,7 +8379,9 @@ class LiveStemBackend: ObservableObject {
 
             if let ch = faderCC.firstIndex(of: number),
                ch < channels.count {
-                channels[ch].setFaderFromMIDI(Float(norm))
+                // Il volume audio l'ha gia' applicato handleMIDIPacketList
+                // sul thread CoreMIDI: qui si aggiorna solo il modello/UI.
+                channels[ch].setFaderFromMIDI(Float(norm), audioAlreadyApplied: true)
                 return
             }
 

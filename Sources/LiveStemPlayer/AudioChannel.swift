@@ -254,7 +254,11 @@ class AudioChannelStrip: ObservableObject, Identifiable {
                 hasPendingUIPublish = true
             }
         }
-        didSet { updateOutputVolume() }
+        didSet {
+            if !isFaderAudioAlreadyApplied {
+                updateOutputVolume()
+            }
+        }
     }
 
     @Published var isMuted: Bool = false {
@@ -491,10 +495,89 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
     // MARK: - Fast MIDI Setters & Throttled UI Sync
 
-    func setFaderFromMIDI(_ value: Float) {
+    /// Aggiorna il modello del fader (UI/Live Set) dal main thread. Se il
+    /// volume audio e' gia' stato applicato dal thread CoreMIDI
+    /// (applyFaderAudioFromMIDIThread) non lo si riscrive: il valore del
+    /// drain sul main thread puo' essere piu' vecchio di quello appena
+    /// applicato e farebbe tornare indietro il fader per un attimo.
+    func setFaderFromMIDI(_ value: Float, audioAlreadyApplied: Bool = false) {
         isApplyingMIDIUpdate = true
+        isFaderAudioAlreadyApplied = audioAlreadyApplied
         faderVolume = value
+        isFaderAudioAlreadyApplied = false
         isApplyingMIDIUpdate = false
+    }
+
+    // MARK: - Fader: risposta immediata senza click
+    //
+    // Prima il CC del fader passava dal main thread (drain MIDI) prima di
+    // toccare l'audio: con la UI impegnata (meter, SwiftUI, caricamenti) il
+    // cut arrivava in ritardo. Ora il volume del faderMixerNode si imposta
+    // direttamente dal thread CoreMIDI; il main thread aggiorna solo la UI.
+    //
+    // Per i salti grandi (cut secchi 100% -> 0%) una micro-rampa di ~8 ms
+    // evita il click (lo stesso problema risolto sul mute, ma molto piu'
+    // corta: non si sente come ritardo). I movimenti normali, a piccoli passi,
+    // vanno diretti. Un nuovo valore annulla la rampa in corso e riparte dal
+    // volume attuale del nodo.
+
+    private static let faderRampQueue = DispatchQueue(
+        label: "com.livestemplayer.faderramp",
+        qos: .userInteractive
+    )
+    /// Salto oltre il quale si usa la micro-rampa (~19 step MIDI su 127).
+    private static let faderJumpThreshold: Float = 0.15
+    private static let faderRampSteps = 4
+    private static let faderRampStepMicroseconds = 2_000 // 4 x 2 ms ~ 8 ms
+
+    private let faderLock = NSLock()
+    private var faderRampGeneration: UInt64 = 0
+    private var isFaderAudioAlreadyApplied: Bool = false
+
+    /// Sicura da chiamare da qualsiasi thread (CoreMIDI incluso).
+    func applyFaderAudioFromMIDIThread(_ value: Float) {
+        setFaderNodeVolume(value, ramped: true)
+    }
+
+    @discardableResult
+    private func bumpFaderRampGeneration() -> UInt64 {
+        faderLock.lock()
+        defer { faderLock.unlock() }
+        faderRampGeneration &+= 1
+        return faderRampGeneration
+    }
+
+    fileprivate func currentFaderRampGeneration() -> UInt64 {
+        faderLock.lock()
+        defer { faderLock.unlock() }
+        return faderRampGeneration
+    }
+
+    private func setFaderNodeVolume(_ value: Float, ramped: Bool) {
+        let target = min(1.0, max(0.0, value))
+        let mixer = faderMixerNode
+        let generation = bumpFaderRampGeneration()
+        let start = min(1.0, max(0.0, mixer.outputVolume))
+
+        guard ramped, abs(target - start) > Self.faderJumpThreshold else {
+            mixer.outputVolume = target
+            return
+        }
+
+        let steps = Self.faderRampSteps
+        let box = FaderRampGenerationBox(owner: self)
+        // Primo passo subito: la risposta parte senza attese.
+        mixer.outputVolume = start + (target - start) / Float(steps)
+        for step in 2...steps {
+            let value = (step == steps)
+                ? target
+                : start + (target - start) * Float(step) / Float(steps)
+            let delay = Self.faderRampStepMicroseconds * (step - 1)
+            Self.faderRampQueue.asyncAfter(deadline: .now() + .microseconds(delay)) {
+                guard box.currentGeneration() == generation else { return }
+                mixer.outputVolume = value
+            }
+        }
     }
 
     func setAux1FromMIDI(_ value: Double) {
@@ -588,7 +671,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
     private func updateOutputVolume() {
         player.volume = 1.0
-        faderMixerNode.outputVolume = faderVolume
+        setFaderNodeVolume(faderVolume, ramped: true)
     }
 
     func applyPreInsertBypassState() {
@@ -710,7 +793,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         applyPreInsertBypassState()
         insertInputAdapter.outputVolume = 1.0
         applyInsertBypassState()
-        faderMixerNode.outputVolume = faderVolume
+        setFaderNodeVolume(faderVolume, ramped: false)
 
         if index != 7 {
             aux1SendNode.outputVolume = Float(
@@ -2698,6 +2781,20 @@ class AudioChannelStrip: ObservableObject, Identifiable {
 
 /// Legge la generazione corrente della rampa di mute da un thread in background
 /// senza trattenere il canale.
+/// Legge la generazione corrente della micro-rampa del fader da un
+/// riferimento debole allo strip.
+private final class FaderRampGenerationBox {
+    private weak var owner: AudioChannelStrip?
+
+    init(owner: AudioChannelStrip) {
+        self.owner = owner
+    }
+
+    func currentGeneration() -> UInt64? {
+        owner?.currentFaderRampGeneration()
+    }
+}
+
 private final class MuteRampGenerationBox {
     private weak var owner: AudioChannelStrip?
 
