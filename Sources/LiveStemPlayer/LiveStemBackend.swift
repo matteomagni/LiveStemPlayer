@@ -1014,6 +1014,7 @@ class LiveStemBackend: ObservableObject {
     @Published private(set) var hasAnyLoadedStem: Bool = false
     @Published private(set) var packSaveMessage: String? = nil
     @Published private(set) var packSaveIsError: Bool = false
+    @Published private(set) var isImportingPack: Bool = false
     @Published private(set) var stemPacksDirectoryPath: String = ""
     @Published private(set) var isUsingCustomStemPacksDirectory: Bool = false
     @Published private(set) var stemPacksDirectoryError: String? = nil
@@ -4090,6 +4091,101 @@ class LiveStemBackend: ObservableObject {
     func resetStemPacksDirectoryToDefault() {
         UserDefaults.standard.removeObject(forKey: Self.customStemPacksDirectoryDefaultsKey)
         scanStemPacks()
+    }
+
+    /// Importa una cartella di file audio come nuovo stem pack: la copia
+    /// (solo file audio e metadata.json di primo livello) dentro la cartella
+    /// StemPacks attiva, poi riscansiona e seleziona il nuovo pack.
+    func importFolderAsStemPack(from sourceURL: URL) {
+        guard !isImportingPack else { return }
+
+        let sourceFolder = sourceURL.standardizedFileURL
+
+        guard let rootURL = resolveStemPacksDirectory()?.standardizedFileURL else {
+            packSaveIsError = true
+            packSaveMessage = "Import fallito: cartella StemPacks non trovata. Impostala nelle Impostazioni."
+            return
+        }
+
+        if sourceFolder.path == rootURL.path ||
+            sourceFolder.deletingLastPathComponent().path == rootURL.path {
+            packSaveIsError = true
+            packSaveMessage = "La cartella è già dentro StemPacks."
+            return
+        }
+
+        let allowedExt: Set<String> = ["wav", "aif", "aiff", "mp3", "m4a", "flac"]
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(
+            at: sourceFolder,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        let audioFiles = entries.filter {
+            allowedExt.contains($0.pathExtension.lowercased()) &&
+                (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true
+        }
+        let metadataFile = entries.first { $0.lastPathComponent == "metadata.json" }
+
+        guard !audioFiles.isEmpty else {
+            packSaveIsError = true
+            packSaveMessage = "Nessun file audio (wav/aif/mp3/m4a/flac) in \(sourceFolder.lastPathComponent)."
+            return
+        }
+
+        // Nome univoco: "Nome", "Nome 2", "Nome 3"...
+        let baseName = sourceFolder.lastPathComponent
+        var destURL = rootURL.appendingPathComponent(baseName, isDirectory: true)
+        var suffix = 2
+        while fm.fileExists(atPath: destURL.path) {
+            destURL = rootURL.appendingPathComponent("\(baseName) \(suffix)", isDirectory: true)
+            suffix += 1
+        }
+
+        let filesToCopy = audioFiles + (metadataFile.map { [$0] } ?? [])
+        let finalDestURL = destURL
+
+        isImportingPack = true
+        packSaveIsError = false
+        packSaveMessage = "Import di \(filesToCopy.count) file in corso..."
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            var errorText: String? = nil
+            do {
+                try fm.createDirectory(at: finalDestURL, withIntermediateDirectories: false, attributes: nil)
+                for file in filesToCopy {
+                    try fm.copyItem(
+                        at: file,
+                        to: finalDestURL.appendingPathComponent(file.lastPathComponent)
+                    )
+                }
+            } catch {
+                errorText = error.localizedDescription
+                try? fm.removeItem(at: finalDestURL)
+            }
+
+            DispatchQueue.main.async {
+                self.isImportingPack = false
+                if let errorText = errorText {
+                    self.packSaveIsError = true
+                    self.packSaveMessage = "Import fallito: \(errorText)"
+                    print("[STEMPACKS] Import fallito da \(sourceFolder.path): \(errorText)")
+                    return
+                }
+
+                self.scanStemPacks()
+                if let idx = self.availablePacks.firstIndex(where: {
+                    $0.folderURL.standardizedFileURL.path == finalDestURL.path
+                }) {
+                    self.highlightedPackIndex = idx
+                }
+                self.packSaveIsError = false
+                self.packSaveMessage = "Importato \"\(finalDestURL.lastPathComponent)\" (\(audioFiles.count) file audio)."
+                print("[STEMPACKS] Importato \(sourceFolder.path) -> \(finalDestURL.path)")
+            }
+        }
     }
 
     func scanAndLoadInitialStemPack() {
