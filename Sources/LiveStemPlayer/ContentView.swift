@@ -2337,6 +2337,15 @@ struct LeftTrackLoaderView: View {
         .disabled(backend.isLoadingPack || backend.isFreezingPack)
 
         Button(action: {
+            importStemPackFolder()
+        }) {
+            Text(backend.isImportingPack ? "Import in corso..." : "Importa cartella...")
+                .font(.system(size: 10.5, weight: .medium))
+                .frame(maxWidth: .infinity)
+        }
+        .disabled(backend.isLoadingPack || backend.isFreezingPack || backend.isImportingPack)
+
+        Button(action: {
             backend.saveCurrentPackConfigurationAndFreeze()
         }) {
             Text(
@@ -2405,6 +2414,19 @@ struct LeftTrackLoaderView: View {
             }
             .frame(maxHeight: .infinity)
         }
+    }
+
+    private func importStemPackFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Scegli una cartella con i file audio da importare come stem pack"
+        panel.prompt = "Importa"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        backend.importFolderAsStemPack(from: url)
     }
 
     private func formattedPackBPM(_ bpm: Double) -> String {
