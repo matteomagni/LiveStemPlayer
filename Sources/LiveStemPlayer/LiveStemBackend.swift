@@ -1243,12 +1243,22 @@ class LiveStemBackend: ObservableObject {
         ) { [weak self] _ in
             guard let self = self else { return }
 
-            for channel in self.channels {
-                channel.flushPendingUIPublishIfNeeded()
+            // In Live Set la GUI e' secondaria (durante il mix non si guarda):
+            // knob/fader a schermo a ~15 Hz invece di 30, meter a ~7.5 Hz
+            // invece di 15. Meno lavoro sul main thread = piu' margine per
+            // audio e MIDI. In Prepare resta tutto com'era.
+            let isLiveSet = self.operatingMode == .liveSet
+            self.uiTimerTickCounter &+= 1
+            let tick = self.uiTimerTickCounter
+
+            if !isLiveSet || (tick & 1) == 0 {
+                for channel in self.channels {
+                    channel.flushPendingUIPublishIfNeeded()
+                }
             }
 
-            self.uiTimerTickCounter &+= 1
-            guard (self.uiTimerTickCounter & 1) == 0 else {
+            let meterTickMask = isLiveSet ? 3 : 1
+            guard (tick & meterTickMask) == 0 else {
                 return
             }
 
@@ -1257,13 +1267,17 @@ class LiveStemBackend: ObservableObject {
                 let dtMs = HostTimeClock.milliseconds(from: self.lastMeterTimerTicks, to: tickStart)
                 // Main thread in ritardo (anche per il rendering SwiftUI dei
                 // meter, che avviene dopo il tick): rallenta i meter.
-                if dtMs >= 120.0 {
+                // Soglie relative all'intervallo atteso (66.7 ms in
+                // Prepare, 133 ms in Live Set).
+                let expectedMs = isLiveSet ? 133.3 : 66.7
+                if dtMs >= expectedMs + 53.0 {
                     self.meterSkipTicks = max(self.meterSkipTicks, 2)
                 }
-                if dtMs >= 250.0 {
+                if dtMs >= expectedMs + 183.0 {
                     PerfLogger.shared.log(String(
-                        format: "[LAG TIMER] meterTimer ritardo=%.1f ms (atteso ~66.7ms, contesto: %@)",
+                        format: "[LAG TIMER] meterTimer ritardo=%.1f ms (atteso ~%.1fms, contesto: %@)",
                         dtMs,
+                        expectedMs,
                         PerfLogger.shared.currentContext
                     ))
                 }
