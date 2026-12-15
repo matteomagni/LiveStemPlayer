@@ -1785,7 +1785,7 @@ class LiveStemBackend: ObservableObject {
             nodes.append(channel.insertDryAdapter)
         }
 
-        if channel.isAuxReturn {
+        if channel.hasAuxFXInStrip {
             nodes.append(channel.returnGainNode)
         }
 
@@ -1793,10 +1793,10 @@ class LiveStemBackend: ObservableObject {
             engine.attach(node)
         }
 
-        // CH7/CH8 (ritorni AUX): send AUX -> Gain -> Mute -> Filtro -> [FX AUX]
+        // CH7 (ritorno AUX1): send AUX1 -> Gain -> Mute -> Filtro -> [FX AUX]
         // -> EQ -> (PAD) -> Volume. L'ingresso del Gain e i collegamenti
         // Filtro -> FX AUX -> EQ sono fatti in rebuildFullAudioGraph.
-        let isReturn = channel.isAuxReturn
+        let isReturn = channel.hasAuxFXInStrip
         if isReturn {
             engine.connect(
                 channel.returnGainNode,
@@ -1819,8 +1819,8 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
-        // EQ -> (Pre-Insert Top ->) Mute Gate (CH1-6).
-        // CH7/CH8: EQ (uscita dell'FX AUX) -> (Pre-Insert ->) stadio PAD/Volume.
+        // EQ -> (Pre-Insert Top ->) Mute Gate (CH1-6 e CH8; CH8 riceve il ritorno FX2 su eqNode).
+        // CH7: EQ (uscita dell'FX AUX) -> (Pre-Insert ->) stadio PAD/Volume.
         if let preNode = channel.preInsertFXNode {
             let preInFmt = channel.preInsertInputFormat
                 ?? validatedPluginFormat(preNode.inputFormat(forBus: 0))
@@ -1857,7 +1857,7 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
-        // Sorgente dello stadio PAD/Volume: Mute Gate (CH1-6), EQ/Pre-Insert (CH7/CH8).
+        // Sorgente dello stadio PAD/Volume: Mute Gate (CH1-6, CH8), EQ/Pre-Insert (CH7).
         let insertStageSource: AVAudioNode
         if isReturn {
             insertStageSource = channel.preInsertFXNode != nil
@@ -1919,9 +1919,9 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
-        // CH1-6: Fader Volume -> Filtro live -> Main + AUX1/AUX2.
+        // CH1-6 e CH8: Fader Volume -> Filtro live -> Main + AUX1/AUX2.
         // Il filtro (Row 3) sta dopo l'Insert Pad FX: filtra anche la coda del PAD.
-        // CH7/CH8: il filtro sta prima dell'FX AUX, l'uscita e' il fader.
+        // CH7: il filtro sta prima dell'FX AUX, l'uscita e' il fader.
         if !isReturn {
             engine.connect(
                 channel.faderMixerNode,
@@ -2103,7 +2103,7 @@ class LiveStemBackend: ObservableObject {
                 nodes.append(channel.insertDryAdapter)
             }
 
-            if channel.isAuxReturn {
+            if channel.hasAuxFXInStrip {
                 nodes.append(channel.returnGainNode)
             }
 
@@ -2267,8 +2267,8 @@ class LiveStemBackend: ObservableObject {
             format: stereoFormat
         )
 
-        // 7. AUX2 (dentro la strip CH8):
-        // Send -> Gain -> Mute -> Filtro -> input adapter -> plugin -> output adapter -> EQ CH8.
+        // 7. AUX2 (routing classico, prima della strip CH8):
+        // Send stereo -> input adapter -> plugin -> output adapter -> CH8.
         let activeAux2FXNode: AVAudioNode =
             aux2CustomFXNode ?? aux2FXNode
 
@@ -2301,16 +2301,8 @@ class LiveStemBackend: ObservableObject {
             "\(aux2PluginOutputFormat.sampleRate) Hz"
         )
 
-        // Somma send AUX2 -> CH8 Gain (-> Mute -> Filtro, in connectChannelGraph)
-        // -> Filtro CH8 -> FX AUX2 -> EQ CH8.
         engine.connect(
             aux2FXMixer,
-            to: channels[7].returnGainNode,
-            format: stereoFormat
-        )
-
-        engine.connect(
-            channels[7].filterNode,
             to: aux2PluginInputAdapter,
             format: stereoFormat
         )
@@ -3733,7 +3725,7 @@ class LiveStemBackend: ObservableObject {
             nodes.append(channel.insertDryAdapter)
         }
 
-        let isReturn = channel.isAuxReturn
+        let isReturn = channel.hasAuxFXInStrip
         if isReturn {
             nodes.append(channel.returnGainNode)
         }
@@ -3743,7 +3735,7 @@ class LiveStemBackend: ObservableObject {
         }
 
         if isReturn {
-            // CH7/CH8: Gain -> Mute -> Filtro (Filtro -> FX AUX -> EQ e' in isSharedAudioGraphValid).
+            // CH7: Gain -> Mute -> Filtro (Filtro -> FX AUX -> EQ e' in isSharedAudioGraphValid).
             guard engine.outputConnectionPoints(for: channel.returnGainNode, outputBus: 0)
                     .contains(where: { $0.node === channel.muteGateMixer }),
                   engine.outputConnectionPoints(for: channel.muteGateMixer, outputBus: 0)
@@ -3767,8 +3759,8 @@ class LiveStemBackend: ObservableObject {
             outputBus: 0
         )
 
-        // CH1-6: EQ -> (Pre-Insert ->) Mute Gate -> stadio PAD/Volume.
-        // CH7/CH8: EQ -> (Pre-Insert ->) stadio PAD/Volume.
+        // CH1-6 e CH8: EQ -> (Pre-Insert ->) Mute Gate -> stadio PAD/Volume.
+        // CH7: EQ -> (Pre-Insert ->) stadio PAD/Volume.
         let insertStageSource: AVAudioNode
         if let preNode = channel.preInsertFXNode {
             // EQ -> preIn -> plugin -> preOut
@@ -3827,7 +3819,7 @@ class LiveStemBackend: ObservableObject {
         }
 
         // Le uscite verso Main/AUX partono dal filtro live (dopo il fader) sui
-        // CH1-6 e dal fader sui CH7/CH8 (il loro filtro sta prima dell'FX AUX).
+        // CH1-6 e CH8, dal fader su CH7 (il suo filtro sta prima dell'FX1).
         let faderOutputs = engine.outputConnectionPoints(
             for: isReturn ? channel.faderMixerNode : channel.filterNode,
             outputBus: 0
@@ -3913,8 +3905,7 @@ class LiveStemBackend: ObservableObject {
 
         // Verifica routing AUX2.
         let activeAux2FXNode: AVAudioNode = aux2CustomFXNode ?? aux2FXNode
-        guard engine.outputConnectionPoints(for: aux2FXMixer, outputBus: 0).contains(where: { $0.node === channels[7].returnGainNode }),
-              engine.outputConnectionPoints(for: channels[7].filterNode, outputBus: 0).contains(where: { $0.node === aux2PluginInputAdapter }),
+        guard engine.outputConnectionPoints(for: aux2FXMixer, outputBus: 0).contains(where: { $0.node === aux2PluginInputAdapter }),
               engine.outputConnectionPoints(for: aux2PluginInputAdapter, outputBus: 0).contains(where: { $0.node === activeAux2FXNode }),
               engine.outputConnectionPoints(for: activeAux2FXNode, outputBus: 0).contains(where: { $0.node === aux2PluginOutputAdapter }),
               engine.outputConnectionPoints(for: aux2PluginOutputAdapter, outputBus: 0).contains(where: { $0.node === channels[7].eqNode }) else {
