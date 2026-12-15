@@ -7461,8 +7461,9 @@ class LiveStemBackend: ObservableObject {
                             ch.hfGainDB = max(-15.0, min(15.0, Double(s.highGainDB)))
                         }
 
-                        if activeModeAtStart == .liveSet {
-                            // Live-Set parte sempre con Gain a 0 dB (il Gain Prepare è nel freeze): non si ricarica.
+                        if activeModeAtStart == .liveSet && i < 6 {
+                            // Stem (CH1-6): in Live-Set il Gain parte da 0 dB (il Gain Prepare è nel freeze).
+                            // CH7/CH8 (ritorni AUX) non sono freezati: ricaricano il Gain salvato in Prepare.
                             ch.gainValue = 0.0
                         } else {
                             ch.gainValue = max(-12.0, min(12.0, Double(s.gainDB)))
