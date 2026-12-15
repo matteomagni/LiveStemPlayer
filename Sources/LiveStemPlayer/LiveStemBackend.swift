@@ -8160,16 +8160,31 @@ class LiveStemBackend: ObservableObject {
 
         guard !parsedMessages.isEmpty else { return }
 
-        // Fader (CC 77-84): volume audio applicato subito, qui sul thread
-        // CoreMIDI. Il main thread (drain qui sotto) aggiorna solo la UI.
+        // Priorita' all'audio: fader (CC 77-84) e mandate AUX dei CH1-7
+        // (AUX2 = CC 13-19, AUX1 = CC 29-35) vengono applicati subito, qui sul
+        // thread CoreMIDI. Il main thread (drain qui sotto) aggiorna solo la
+        // UI, quando ha tempo: una GUI lenta non ritarda piu' l'audio.
         midiFaderStripsLock.lock()
         let faderStrips = midiFaderStrips
         midiFaderStripsLock.unlock()
         for msg in parsedMessages where msg.type == 0xB0 {
-            guard (77...84).contains(msg.number) else { continue }
-            let ch = Int(msg.number) - 77
-            guard ch < faderStrips.count else { continue }
-            faderStrips[ch].applyFaderAudioFromMIDIThread(Float(msg.value) / 127.0)
+            let norm = Double(msg.value) / 127.0
+            switch msg.number {
+            case 77...84:
+                let ch = Int(msg.number) - 77
+                guard ch < faderStrips.count else { continue }
+                faderStrips[ch].applyFaderAudioFromMIDIThread(Float(norm))
+            case 13...20:
+                let ch = Int(msg.number) - 13
+                guard ch < faderStrips.count else { continue }
+                faderStrips[ch].applyAuxSendAudioFromMIDIThread(aux: 2, value: norm * 100.0)
+            case 29...36:
+                let ch = Int(msg.number) - 29
+                guard ch < faderStrips.count else { continue }
+                faderStrips[ch].applyAuxSendAudioFromMIDIThread(aux: 1, value: norm * 100.0)
+            default:
+                continue
+            }
         }
 
         var shouldScheduleDrain = false
@@ -8360,14 +8375,22 @@ class LiveStemBackend: ObservableObject {
 
             if let ch = row1Aux2CC.firstIndex(of: number),
                ch < channels.count {
-                channels[ch].setAux2FromMIDI(norm * 100.0)
+                channels[ch].setAux2FromMIDI(
+                    norm * 100.0,
+                    audioAlreadyApplied: channels[ch].canApplyAuxSendFromMIDIThread
+                )
                 return
             }
 
             if let ch = row2Aux1CC.firstIndex(of: number),
                ch < channels.count {
                 let maxVal = (ch == 7) ? 1000.0 : 100.0
-                channels[ch].setAux1FromMIDI(norm * maxVal)
+                // CH1-7: volume della mandata gia' applicato sul thread
+                // CoreMIDI. CH8 (J37) resta applicato qui.
+                channels[ch].setAux1FromMIDI(
+                    norm * maxVal,
+                    audioAlreadyApplied: channels[ch].canApplyAuxSendFromMIDIThread
+                )
                 return
             }
 

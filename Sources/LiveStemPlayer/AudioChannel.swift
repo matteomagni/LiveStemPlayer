@@ -437,9 +437,11 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         }
         didSet {
             if index != 7 {
-                aux1SendNode.outputVolume = Float(
-                    min(100.0, max(0.0, aux1Value)) / 100.0
-                )
+                if !isAuxAudioAlreadyApplied {
+                    aux1SendNode.outputVolume = Float(
+                        min(100.0, max(0.0, aux1Value)) / 100.0
+                    )
+                }
             } else {
                 onAux1ValueChanged?(aux1Value)
             }
@@ -456,9 +458,11 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         }
         didSet {
             if index != 7 {
-                aux2SendNode.outputVolume = Float(
-                    min(100.0, max(0.0, aux2Value)) / 100.0
-                )
+                if !isAuxAudioAlreadyApplied {
+                    aux2SendNode.outputVolume = Float(
+                        min(100.0, max(0.0, aux2Value)) / 100.0
+                    )
+                }
             } else {
                 onAux2ValueChanged?(aux2Value)
             }
@@ -506,6 +510,27 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         faderVolume = value
         isFaderAudioAlreadyApplied = false
         isApplyingMIDIUpdate = false
+    }
+
+    // MARK: - Mandate AUX: volume applicato dal thread CoreMIDI
+
+    private var isAuxAudioAlreadyApplied: Bool = false
+
+    /// true se la mandata AUX di questo canale e' un semplice volume
+    /// (CH1-7) e si puo' quindi applicare subito dal thread CoreMIDI.
+    /// Su CH8 i knob AUX muovono parametri del J37: restano sul main thread.
+    var canApplyAuxSendFromMIDIThread: Bool { index != 7 }
+
+    /// Sicura da chiamare da qualsiasi thread (CoreMIDI incluso).
+    /// `value` in 0-100 come aux1Value/aux2Value.
+    func applyAuxSendAudioFromMIDIThread(aux: Int, value: Double) {
+        guard canApplyAuxSendFromMIDIThread else { return }
+        let volume = Float(min(100.0, max(0.0, value)) / 100.0)
+        if aux == 1 {
+            aux1SendNode.outputVolume = volume
+        } else {
+            aux2SendNode.outputVolume = volume
+        }
     }
 
     // MARK: - Fader: risposta immediata senza click
@@ -580,15 +605,19 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         }
     }
 
-    func setAux1FromMIDI(_ value: Double) {
+    func setAux1FromMIDI(_ value: Double, audioAlreadyApplied: Bool = false) {
         isApplyingMIDIUpdate = true
+        isAuxAudioAlreadyApplied = audioAlreadyApplied
         aux1Value = value
+        isAuxAudioAlreadyApplied = false
         isApplyingMIDIUpdate = false
     }
 
-    func setAux2FromMIDI(_ value: Double) {
+    func setAux2FromMIDI(_ value: Double, audioAlreadyApplied: Bool = false) {
         isApplyingMIDIUpdate = true
+        isAuxAudioAlreadyApplied = audioAlreadyApplied
         aux2Value = value
+        isAuxAudioAlreadyApplied = false
         isApplyingMIDIUpdate = false
     }
 
