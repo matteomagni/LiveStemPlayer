@@ -1156,6 +1156,9 @@ class LiveStemBackend: ObservableObject {
     private let masterLeftMeterAccumulator = MeterPeakAccumulator()
     private let masterRightMeterAccumulator = MeterPeakAccumulator()
     private var isMasterMeterTapInstalled: Bool = false
+    /// Nodo su cui è installato il tap dei meter master: l'uscita diretta del
+    /// Master FX (es. L1) se presente, altrimenti l'uscita del mixer principale.
+    private var masterMeterTapNode: AVAudioNode?
 
     private let mainThreadWatchdog = MainThreadWatchdog()
     private let coreAudioMonitor = CoreAudioGlitchMonitor()
@@ -1579,13 +1582,28 @@ class LiveStemBackend: ObservableObject {
     }
 
     private func installMasterMeterTap() {
-        guard !isMasterMeterTapInstalled, masterPostFXMixer.engine != nil else { return }
+        guard !isMasterMeterTapInstalled else { return }
+
+        // I LED master leggono direttamente l'uscita del plugin Master FX
+        // (post-maximizer), senza passare dagli adattatori e dal post-mixer:
+        // l'uscita di masterPostFXMixer è nel formato del dispositivo audio
+        // (può avere più di 2 canali) e il mixer può attenuare L/R rispetto
+        // a quello che segna l'uscita del plugin.
+        let tapNode: AVAudioNode
+        if let masterNode = masterFXNode, masterNode.engine === engine {
+            tapNode = masterNode
+        } else if engine.mainMixerNode.engine != nil {
+            tapNode = engine.mainMixerNode
+        } else {
+            return
+        }
+
         let leftAcc = masterLeftMeterAccumulator
         let rightAcc = masterRightMeterAccumulator
         let glitchTracker = masterTapGlitchTracker
         glitchTracker.resetTiming()
 
-        masterPostFXMixer.installTap(
+        tapNode.installTap(
             onBus: 0,
             bufferSize: 1024,
             format: nil
@@ -1624,12 +1642,16 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
+        masterMeterTapNode = tapNode
         isMasterMeterTapInstalled = true
     }
 
     private func removeMasterMeterTap() {
         guard isMasterMeterTapInstalled else { return }
-        masterPostFXMixer.removeTap(onBus: 0)
+        if let tapNode = masterMeterTapNode, tapNode.engine != nil {
+            tapNode.removeTap(onBus: 0)
+        }
+        masterMeterTapNode = nil
         isMasterMeterTapInstalled = false
         masterLeftMeterAccumulator.resetPending()
         masterRightMeterAccumulator.resetPending()
@@ -2800,6 +2822,10 @@ class LiveStemBackend: ObservableObject {
 
     private func detachAndClearNode(_ node: AVAudioUnit?) {
         guard let node = node else { return }
+        if node === masterMeterTapNode {
+            // Il tap dei LED master sta su questo plugin: va tolto prima del detach.
+            removeMasterMeterTap()
+        }
         if node.engine === engine {
             engine.disconnectNodeInput(node)
             engine.disconnectNodeOutput(node)
