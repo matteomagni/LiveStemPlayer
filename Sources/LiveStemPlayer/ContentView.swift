@@ -2481,7 +2481,7 @@ struct LeftTrackLoaderView: View {
         Button(action: {
             importStemPackFolder()
         }) {
-            Text(backend.isImportingPack ? "Import in corso..." : "Importa cartella...")
+            Text(backend.isImportingPack ? "Import in corso..." : "Importa stempack...")
                 .font(.system(size: 10.5, weight: .medium))
                 .frame(maxWidth: .infinity)
         }
@@ -2560,7 +2560,7 @@ struct LeftTrackLoaderView: View {
 
     private func importStemPackFolder() {
         let panel = NSOpenPanel()
-        panel.title = "Scegli una cartella con i file audio da importare come stem pack"
+        panel.title = "Importa stempack: scegli una cartella con i file audio"
         panel.prompt = "Importa"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
