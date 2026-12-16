@@ -34,7 +34,8 @@ struct HeaderView: View {
     @ObservedObject var backend: LiveStemBackend
     @State private var bpmInputText: String = "120"
     @State private var isSettingsPresented: Bool = false
-    @State private var isSetAllInsertPickerPresented: Bool = false
+    @State private var isDefaultPadPickerPresented: Bool = false
+    @State private var defaultPadPickerTarget: LiveStemBackend.DefaultPadFXTarget = .allStems
 
     private func formattedBPM(_ bpm: Double) -> String {
         if abs(bpm - bpm.rounded()) < 0.005 {
@@ -69,27 +70,28 @@ struct HeaderView: View {
                 launchControlTemplateSection
 
                 bpmControlSection
-                    .sheet(isPresented: $isSetAllInsertPickerPresented) {
+                    .sheet(isPresented: $isDefaultPadPickerPresented) {
                         // IsolatedHost: la finestra non si ricalcola a ogni
                         // aggiornamento del backend (meter, clock...).
-                        IsolatedHost(id: "fx-picker-all-insert") {
-                            AnyView(
+                        IsolatedHost(id: "fx-picker-default-pad-\(self.defaultPadPickerTitle)") {
+                            let target = self.defaultPadPickerTarget
+                            return AnyView(
                                 AUPluginPickerModal(
-                                    slotTitle: "ALL INSERT PAD FX",
+                                    slotTitle: self.defaultPadPickerTitle,
                                     catalog: AUPluginCatalog.shared,
-                                    allowNone: false,
+                                    allowNone: true,
                                     onSelect: { choice in
                                         switch choice {
                                         case .none:
-                                            break
+                                            self.backend.clearDefaultPadFX(for: target)
                                         case .builtIn(let type):
-                                            self.backend.setAllInsertPadBuiltIn(type: type)
+                                            self.backend.setDefaultPadFXBuiltIn(type, for: target)
                                         case .audioUnit(let component):
-                                            self.backend.setAllInsertPadPlugin(component)
+                                            self.backend.setDefaultPadFXPlugin(component, for: target)
                                         }
                                     },
                                     onClose: {
-                                        self.isSetAllInsertPickerPresented = false
+                                        self.isDefaultPadPickerPresented = false
                                     }
                                 )
                             )
@@ -113,13 +115,14 @@ struct HeaderView: View {
                 .sheet(isPresented: $isSettingsPresented) {
                     SettingsModalView(
                         backend: self.backend,
-                        onSetAllInsertPadFX: {
+                        onPickDefaultPadFX: { target in
+                            self.defaultPadPickerTarget = target
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                                self.isSetAllInsertPickerPresented = true
+                                self.isDefaultPadPickerPresented = true
                             }
                         }
                     )
-                    .frame(width: 540, height: 375)
+                    .frame(width: 560, height: 440)
                 }
             }
 
@@ -129,6 +132,13 @@ struct HeaderView: View {
                     .foregroundColor(Color.orange)
                     .lineLimit(1)
             }
+        }
+    }
+
+    private var defaultPadPickerTitle: String {
+        switch defaultPadPickerTarget {
+        case .allStems: return "DEFAULT PAD FX"
+        case .channel(let i): return "DEFAULT PAD FX CHANNEL \(i + 1)"
         }
     }
 
@@ -329,7 +339,7 @@ struct HeaderView: View {
 
 struct SettingsModalView: View {
     @ObservedObject var backend: LiveStemBackend
-    let onSetAllInsertPadFX: () -> Void
+    let onPickDefaultPadFX: (LiveStemBackend.DefaultPadFXTarget) -> Void
     @Environment(\.presentationMode) var presentationMode
 
     var body: some View {
@@ -414,25 +424,25 @@ struct SettingsModalView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Insert Pad (FX Canali)")
+                Text("Default Pad FX")
                     .font(.system(size: 12, weight: .bold))
 
-                Text("Imposta lo stesso plugin Insert o rimuove tutti gli Insert su tutti i canali e i pack.")
+                Text("Effetto messo sul PAD FX quando uno stempack viene caricato per la prima volta. Se poi lo togli, il brano resta senza.")
                     .font(.system(size: 10))
                     .foregroundColor(Color.secondary)
+                    .lineLimit(2)
 
-                HStack(spacing: 8) {
-                    Button("Set All Insert Pad FX") {
-                        self.presentationMode.wrappedValue.dismiss()
-                        self.onSetAllInsertPadFX()
-                    }
-                    .disabled(backend.isLoadingPack)
+                defaultPadRow(
+                    title: "Default Pad FX (CH1-6)",
+                    currentName: backend.defaultPadFXName,
+                    target: .allStems
+                )
 
-                    Button("Reset All Insert Pad FX") {
-                        self.backend.resetAllInsertPadFX()
-                    }
-                    .disabled(backend.isLoadingPack)
-                }
+                defaultPadRow(
+                    title: "Default Pad FX Channel 2",
+                    currentName: backend.defaultPadFXCH2Name,
+                    target: .channel(1)
+                )
 
                 if let cleanupMessage = backend.insertCleanupStatusMessage {
                     Text(cleanupMessage)
@@ -2927,5 +2937,46 @@ struct IsolatedHost<ID: Hashable>: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: IsolatedHostContainerView, context: Context) {
+    }
+}
+
+extension SettingsModalView {
+    /// Riga di Settings per un Default Pad FX: nome attuale + scelta plugin,
+    /// copia dal PAD FX caricato ora sul canale, o nessun effetto.
+    func defaultPadRow(
+        title: String,
+        currentName: String?,
+        target: LiveStemBackend.DefaultPadFXTarget
+    ) -> some View {
+        let sourceChannel: Int
+        switch target {
+        case .allStems: sourceChannel = 0
+        case .channel(let i): sourceChannel = i
+        }
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(currentName ?? "Nessun effetto")
+                    .font(.system(size: 10))
+                    .foregroundColor(currentName == nil ? Color.secondary : Color.primary)
+                    .lineLimit(1)
+            }
+            .frame(width: 170, alignment: .leading)
+
+            Button("Scegli...") {
+                self.presentationMode.wrappedValue.dismiss()
+                self.onPickDefaultPadFX(target)
+            }
+
+            Button("Copia da CH\(sourceChannel + 1)") {
+                self.backend.setDefaultPadFXFromChannel(sourceChannel, for: target)
+            }
+
+            Button("Nessuno") {
+                self.backend.clearDefaultPadFX(for: target)
+            }
+            .disabled(currentName == nil)
+        }
     }
 }
