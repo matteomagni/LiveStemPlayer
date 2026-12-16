@@ -748,6 +748,11 @@ class LiveStemBackend: ObservableObject {
     /// Tick di meter da saltare dopo un aggiornamento lento: i meter possono
     /// rallentare, l'audio no (il main thread resta libero per il resto).
     private var meterSkipTicks: Int = 0
+    /// Ultimo aggiornamento effettivo dei meter: serve a non lasciarli mai
+    /// fermi piu' di meterMaxStaleMs, anche con il main thread sempre in
+    /// ritardo (prima i tick saltati potevano bloccarli del tutto).
+    private var lastMeterUpdateTicks: UInt64 = 0
+    private static let meterMaxStaleMs: Double = 300.0
     private var aux2ObserverWindowStartTicks: UInt64 = 0
     private var aux2ObserverBurstCount: Int = 0
 
@@ -1236,6 +1241,8 @@ class LiveStemBackend: ObservableObject {
     private func setupMeterTimer() {
         meterTimer?.invalidate()
         lastMeterTimerTicks = 0
+        lastMeterUpdateTicks = 0
+        meterSkipTicks = 0
         uiTimerTickCounter = 0
         let timer = Timer(
             timeInterval: 1.0 / 30.0,
@@ -1263,6 +1270,11 @@ class LiveStemBackend: ObservableObject {
             }
 
             let tickStart = HostTimeClock.nowTicks()
+            // Il ritardo misurato qui fa saltare i tick SUCCESSIVI, non
+            // questo: altrimenti, con il timer sempre un po' in ritardo
+            // (Live Set: un tick meter ogni ~133 ms), ogni tick si
+            // autoannullava e i meter restavano fermi.
+            var lateSkipTicks = 0
             if self.lastMeterTimerTicks != 0 {
                 let dtMs = HostTimeClock.milliseconds(from: self.lastMeterTimerTicks, to: tickStart)
                 // Main thread in ritardo (anche per il rendering SwiftUI dei
@@ -1271,7 +1283,7 @@ class LiveStemBackend: ObservableObject {
                 // Prepare, 133 ms in Live Set).
                 let expectedMs = isLiveSet ? 133.3 : 66.7
                 if dtMs >= expectedMs + 53.0 {
-                    self.meterSkipTicks = max(self.meterSkipTicks, 2)
+                    lateSkipTicks = isLiveSet ? 1 : 2
                 }
                 if dtMs >= expectedMs + 183.0 {
                     PerfLogger.shared.log(String(
@@ -1294,16 +1306,23 @@ class LiveStemBackend: ObservableObject {
             // - tick precedente lento: salta qualche tick (i picchi restano
             //   accumulati in modo atomico e verranno mostrati al tick dopo)
             //   (la diagnostica dei tap invece gira sempre).
+            // - in ogni caso, se la finestra e' visibile, i meter non restano
+            //   fermi piu' di ~300 ms.
             var updateMeters = true
-            if self.meterSkipTicks > 0 {
+            if !NSApp.occlusionState.contains(.visible) {
+                updateMeters = false
+            } else if self.meterSkipTicks > 0 {
                 self.meterSkipTicks -= 1
-                updateMeters = false
-            } else if !NSApp.occlusionState.contains(.visible) {
-                updateMeters = false
+                let staleMs = self.lastMeterUpdateTicks == 0
+                    ? Double.infinity
+                    : HostTimeClock.milliseconds(from: self.lastMeterUpdateTicks, to: tickStart)
+                updateMeters = staleMs >= Self.meterMaxStaleMs
             }
+            self.meterSkipTicks = max(self.meterSkipTicks, lateSkipTicks)
 
             let now = CFAbsoluteTimeGetCurrent()
             if updateMeters {
+                self.lastMeterUpdateTicks = tickStart
                 for channel in self.channels {
                     channel.updateMeterSnapshot(now: now)
                 }
@@ -1318,8 +1337,10 @@ class LiveStemBackend: ObservableObject {
             self.masterTapGlitchTracker.flushAndLogIfNeeded(nowTicks: tickStart)
 
             let execMs = HostTimeClock.milliseconds(from: tickStart)
-            if execMs >= 8.0 {
-                self.meterSkipTicks = execMs >= 25.0 ? 4 : 1
+            if updateMeters, execMs >= 8.0 {
+                // Live Set: un tick vale gia' ~133 ms, si salta di meno.
+                let skip = execMs >= 25.0 ? (isLiveSet ? 2 : 4) : 1
+                self.meterSkipTicks = max(self.meterSkipTicks, skip)
             }
             if execMs >= 25.0 {
                 PerfLogger.shared.log(String(
