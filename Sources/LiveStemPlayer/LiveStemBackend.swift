@@ -6877,6 +6877,35 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
+    /// Pack da cui prendere il PAD FX di default per canale.
+    /// Chiave = indice canale (0-based), valore = indice canale nel pack sorgente.
+    static let defaultInsertSourcePackName = "Beat It"
+    private static let defaultInsertChannelMap: [Int: Int] = [1: 1] // CH2 <- CH2 di "Beat It"
+
+    private static func normalizedPackKey(_ name: String) -> String {
+        name.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// PAD FX (Insert) di default per un canale quando il pack caricato non ne ha uno salvato.
+    /// Legge la configurazione già in memoria (`availablePacks`): nessun I/O su disco.
+    private func defaultChannelInsertFX(
+        forChannel channelIndex: Int,
+        excludingPackAt excludedFolder: URL
+    ) -> FXSlotConfiguration? {
+        guard let sourceChannel = Self.defaultInsertChannelMap[channelIndex] else { return nil }
+        let key = Self.normalizedPackKey(Self.defaultInsertSourcePackName)
+        guard let source = availablePacks.first(where: {
+            Self.normalizedPackKey($0.metadata.packName) == key ||
+            Self.normalizedPackKey($0.folderURL.lastPathComponent) == key
+        }), source.folderURL != excludedFolder else {
+            return nil
+        }
+        if let inserts = source.metadata.channelInsertFX {
+            return sourceChannel < inserts.count ? inserts[sourceChannel] : nil
+        }
+        return sourceChannel < 6 ? source.metadata.padFX : nil
+    }
+
     func loadHighlightedPack(autoPlay: Bool = false) {
         loadStemPack(
             at: highlightedPackIndex,
@@ -7002,6 +7031,15 @@ class LiveStemBackend: ObservableObject {
         } else if let legacyPad = pack.metadata.padFX {
             for i in 0..<min(6, totalChannels) {
                 targetInsertConfigs[i] = legacyPad
+            }
+        }
+
+        // Default PAD FX: se il pack non ha un Insert salvato su un canale,
+        // usa l'effetto di default (CH2 = PAD FX salvato in "Beat It").
+        for i in 0..<totalChannels where targetInsertConfigs[i] == nil {
+            if let fallback = defaultChannelInsertFX(forChannel: i, excludingPackAt: pack.folderURL) {
+                targetInsertConfigs[i] = fallback
+                print("[CH\(i + 1) INSERT] Nessun PAD FX salvato nel pack: uso il default da '\(Self.defaultInsertSourcePackName)'.")
             }
         }
 
