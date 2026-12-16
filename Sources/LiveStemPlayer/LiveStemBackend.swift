@@ -3886,6 +3886,7 @@ class LiveStemBackend: ObservableObject {
         }
 
         print("[STEMPACKS] Trovati \(availablePacks.count) pack in \(rootURL.path)")
+        ensureDefaultInsertFXSnapshot()
     }
 
     @discardableResult
@@ -6877,33 +6878,111 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
-    /// Pack da cui prendere il PAD FX di default per canale.
-    /// Chiave = indice canale (0-based), valore = indice canale nel pack sorgente.
+    // MARK: - PAD FX di default (copia fissa)
+
+    /// Pack da cui viene copiato, una sola volta, il PAD FX di default.
     static let defaultInsertSourcePackName = "Beat It"
+    /// Chiave = canale di destinazione (0-based), valore = canale sorgente nel pack "Beat It".
     private static let defaultInsertChannelMap: [Int: Int] = [1: 1] // CH2 <- CH2 di "Beat It"
+
+    private struct PersistedDefaultInsertFX: Codable {
+        /// Chiave = indice canale (0-based) come stringa.
+        var channels: [String: FXSlotConfiguration]
+    }
+
+    /// Copia fissa dei PAD FX di default (nil = non ancora catturata).
+    private var defaultInsertFXSnapshot: [Int: FXSlotConfiguration]?
+
+    private static var persistedDefaultInsertFXURL: URL? {
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return base
+            .appendingPathComponent("LiveStemPlayer", isDirectory: true)
+            .appendingPathComponent("default_pad_fx.json")
+    }
 
     private static func normalizedPackKey(_ name: String) -> String {
         name.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
-    /// PAD FX (Insert) di default per un canale quando il pack caricato non ne ha uno salvato.
-    /// Legge la configurazione già in memoria (`availablePacks`): nessun I/O su disco.
-    private func defaultChannelInsertFX(
-        forChannel channelIndex: Int,
-        excludingPackAt excludedFolder: URL
-    ) -> FXSlotConfiguration? {
-        guard let sourceChannel = Self.defaultInsertChannelMap[channelIndex] else { return nil }
+    /// Carica la copia fissa da disco; se non esiste ancora la crea copiando
+    /// il PAD FX attuale di CH2 di "Beat It". Dopo la prima copia, modifiche
+    /// a "Beat It" non cambiano più il default.
+    private func ensureDefaultInsertFXSnapshot() {
+        guard defaultInsertFXSnapshot == nil,
+              let url = Self.persistedDefaultInsertFXURL else { return }
+
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(PersistedDefaultInsertFX.self, from: data) {
+            var snapshot: [Int: FXSlotConfiguration] = [:]
+            for (key, config) in decoded.channels {
+                if let idx = Int(key) { snapshot[idx] = config }
+            }
+            defaultInsertFXSnapshot = snapshot
+            return
+        }
+
         let key = Self.normalizedPackKey(Self.defaultInsertSourcePackName)
         guard let source = availablePacks.first(where: {
             Self.normalizedPackKey($0.metadata.packName) == key ||
             Self.normalizedPackKey($0.folderURL.lastPathComponent) == key
-        }), source.folderURL != excludedFolder else {
-            return nil
+        }) else { return }
+
+        var snapshot: [Int: FXSlotConfiguration] = [:]
+        for (dest, src) in Self.defaultInsertChannelMap {
+            let config: FXSlotConfiguration?
+            if let inserts = source.metadata.channelInsertFX {
+                config = src < inserts.count ? inserts[src] : nil
+            } else {
+                config = src < 6 ? source.metadata.padFX : nil
+            }
+            if let config = config { snapshot[dest] = config }
         }
-        if let inserts = source.metadata.channelInsertFX {
-            return sourceChannel < inserts.count ? inserts[sourceChannel] : nil
+        guard !snapshot.isEmpty else { return }
+
+        let payload = PersistedDefaultInsertFX(
+            channels: Dictionary(uniqueKeysWithValues: snapshot.map { (String($0.key), $0.value) })
+        )
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(payload).write(to: url, options: .atomic)
+            defaultInsertFXSnapshot = snapshot
+            print("[DEFAULT PAD FX] Copiato il PAD FX di '\(source.metadata.packName)' come default in \(url.path)")
+        } catch {
+            print("[DEFAULT PAD FX WARN] Impossibile salvare \(url.path): \(error.localizedDescription)")
         }
-        return sourceChannel < 6 ? source.metadata.padFX : nil
+    }
+
+    /// Scrive nel metadata.json del pack i PAD FX di default appena applicati,
+    /// così il pack non è più "nuovo": da qui in poi vale solo quello salvato
+    /// (se l'effetto viene rimosso, il brano resta senza effetto).
+    private func persistDefaultInsertsToNewPack(
+        folderURL: URL,
+        baseMetadata: StemPackMetadata,
+        inserts: [FXSlotConfiguration?]
+    ) {
+        var metadata = baseMetadata
+        metadata.padFX = nil
+        metadata.channelInsertFX = inserts
+        let metaURL = folderURL.appendingPathComponent("metadata.json")
+        if let idx = availablePacks.firstIndex(where: { $0.folderURL == folderURL }) {
+            availablePacks[idx].metadata = metadata
+        }
+        DispatchQueue.global(qos: .utility).async {
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try encoder.encode(metadata).write(to: metaURL, options: .atomic)
+            } catch {
+                print("[DEFAULT PAD FX WARN] Errore scrittura \(metaURL.path): \(error.localizedDescription)")
+            }
+        }
     }
 
     func loadHighlightedPack(autoPlay: Bool = false) {
@@ -7034,12 +7113,25 @@ class LiveStemBackend: ObservableObject {
             }
         }
 
-        // Default PAD FX: se il pack non ha un Insert salvato su un canale,
-        // usa l'effetto di default (CH2 = PAD FX salvato in "Beat It").
-        for i in 0..<totalChannels where targetInsertConfigs[i] == nil {
-            if let fallback = defaultChannelInsertFX(forChannel: i, excludingPackAt: pack.folderURL) {
-                targetInsertConfigs[i] = fallback
-                print("[CH\(i + 1) INSERT] Nessun PAD FX salvato nel pack: uso il default da '\(Self.defaultInsertSourcePackName)'.")
+        // Default PAD FX: solo per un pack nuovo (importato o caricato per la
+        // prima volta, cioè senza PAD FX mai salvati) si applica la copia fissa
+        // del PAD FX di "Beat It". Viene subito scritta nel metadata.json.
+        if savedInserts == nil && pack.metadata.padFX == nil {
+            ensureDefaultInsertFXSnapshot()
+            if let snapshot = defaultInsertFXSnapshot, !snapshot.isEmpty {
+                var applied = false
+                for (i, config) in snapshot where i < totalChannels && targetInsertConfigs[i] == nil {
+                    targetInsertConfigs[i] = config
+                    applied = true
+                    print("[CH\(i + 1) INSERT] Pack nuovo: applico il PAD FX di default.")
+                }
+                if applied {
+                    persistDefaultInsertsToNewPack(
+                        folderURL: pack.folderURL,
+                        baseMetadata: pack.metadata,
+                        inserts: (0..<max(8, totalChannels)).map { $0 < totalChannels ? targetInsertConfigs[$0] : nil }
+                    )
+                }
             }
         }
 
