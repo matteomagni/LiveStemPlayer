@@ -3886,6 +3886,7 @@ class LiveStemBackend: ObservableObject {
         }
 
         print("[STEMPACKS] Trovati \(availablePacks.count) pack in \(rootURL.path)")
+        ensureDefaultPadFXLoaded()
     }
 
     @discardableResult
@@ -6877,6 +6878,218 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
+    // MARK: - Default PAD FX (Settings)
+
+    /// Slot dei Default PAD FX impostabili da Settings.
+    enum DefaultPadFXTarget: Equatable {
+        /// "Default Pad FX": CH1-6 (stem).
+        case allStems
+        /// "Default Pad FX Channel N" (0-based): ha la precedenza su `allStems`.
+        case channel(Int)
+    }
+
+    /// Pack da cui, solo la prima volta (file di default assente), viene
+    /// copiato il Default Pad FX di CH2.
+    static let defaultInsertSourcePackName = "Beat It"
+
+    private struct PersistedDefaultInsertFX: Codable {
+        var allStems: FXSlotConfiguration?
+        /// Chiave = indice canale (0-based) come stringa.
+        var channels: [String: FXSlotConfiguration]?
+    }
+
+    private var defaultPadFXAllStems: FXSlotConfiguration?
+    private var defaultPadFXByChannel: [Int: FXSlotConfiguration] = [:]
+    private var isDefaultPadFXLoaded = false
+
+    /// Nomi mostrati in Settings (nil = nessun effetto).
+    @Published private(set) var defaultPadFXName: String? = nil
+    @Published private(set) var defaultPadFXCH2Name: String? = nil
+
+    private static var persistedDefaultInsertFXURL: URL? {
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return base
+            .appendingPathComponent("LiveStemPlayer", isDirectory: true)
+            .appendingPathComponent("default_pad_fx.json")
+    }
+
+    private static func normalizedPackKey(_ name: String) -> String {
+        name.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    private static func displayName(for config: FXSlotConfiguration?) -> String? {
+        guard let config = config else { return nil }
+        if let name = config.pluginName, !name.isEmpty { return name }
+        return AuxEffectType(rawValue: config.builtInEffectRawValue)?.defaultDisplayName ?? "Plugin"
+    }
+
+    private func refreshDefaultPadFXNames() {
+        defaultPadFXName = Self.displayName(for: defaultPadFXAllStems)
+        defaultPadFXCH2Name = Self.displayName(for: defaultPadFXByChannel[1])
+    }
+
+    /// Default PAD FX per un canale: prima quello specifico del canale, poi quello generale (CH1-6).
+    private func defaultPadFX(forChannel index: Int) -> FXSlotConfiguration? {
+        if let specific = defaultPadFXByChannel[index] { return specific }
+        return index < 6 ? defaultPadFXAllStems : nil
+    }
+
+    /// Carica i Default PAD FX da disco. Se il file non esiste ancora, il
+    /// Default Pad FX Channel 2 viene copiato una volta dal PAD FX di CH2 di
+    /// "Beat It" (copia fissa: cambiare Beat It dopo non cambia il default).
+    private func ensureDefaultPadFXLoaded() {
+        guard !isDefaultPadFXLoaded, let url = Self.persistedDefaultInsertFXURL else { return }
+
+        if let data = try? Data(contentsOf: url) {
+            if let decoded = try? JSONDecoder().decode(PersistedDefaultInsertFX.self, from: data) {
+                defaultPadFXAllStems = decoded.allStems
+                var byChannel: [Int: FXSlotConfiguration] = [:]
+                for (key, config) in decoded.channels ?? [:] {
+                    if let idx = Int(key) { byChannel[idx] = config }
+                }
+                defaultPadFXByChannel = byChannel
+            } else {
+                print("[DEFAULT PAD FX WARN] default_pad_fx.json non leggibile: nessun default.")
+            }
+            isDefaultPadFXLoaded = true
+            refreshDefaultPadFXNames()
+            return
+        }
+
+        // Primo avvio: serve la lista pack per trovare "Beat It".
+        guard !availablePacks.isEmpty else { return }
+        isDefaultPadFXLoaded = true
+
+        let key = Self.normalizedPackKey(Self.defaultInsertSourcePackName)
+        if let source = availablePacks.first(where: {
+            Self.normalizedPackKey($0.metadata.packName) == key ||
+            Self.normalizedPackKey($0.folderURL.lastPathComponent) == key
+        }) {
+            let ch2: FXSlotConfiguration?
+            if let inserts = source.metadata.channelInsertFX {
+                ch2 = inserts.count > 1 ? inserts[1] : nil
+            } else {
+                ch2 = source.metadata.padFX
+            }
+            if let ch2 = ch2 {
+                defaultPadFXByChannel[1] = ch2
+                print("[DEFAULT PAD FX] Default Pad FX Channel 2 copiato da '\(source.metadata.packName)'.")
+            }
+        }
+        persistDefaultPadFX()
+    }
+
+    private func persistDefaultPadFX() {
+        refreshDefaultPadFXNames()
+        guard let url = Self.persistedDefaultInsertFXURL else { return }
+        let payload = PersistedDefaultInsertFX(
+            allStems: defaultPadFXAllStems,
+            channels: Dictionary(uniqueKeysWithValues: defaultPadFXByChannel.map { (String($0.key), $0.value) })
+        )
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(payload).write(to: url, options: .atomic)
+        } catch {
+            print("[DEFAULT PAD FX WARN] Impossibile salvare \(url.path): \(error.localizedDescription)")
+        }
+    }
+
+    private func setDefaultPadFX(_ config: FXSlotConfiguration?, for target: DefaultPadFXTarget) {
+        ensureDefaultPadFXLoaded()
+        isDefaultPadFXLoaded = true
+        switch target {
+        case .allStems:
+            defaultPadFXAllStems = config
+        case .channel(let index):
+            defaultPadFXByChannel[index] = config
+        }
+        persistDefaultPadFX()
+    }
+
+    /// Imposta come default un effetto built-in (parametri di fabbrica).
+    func setDefaultPadFXBuiltIn(_ type: AuxEffectType, for target: DefaultPadFXTarget) {
+        let node = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
+        let config = captureOptionalFXSlotConfiguration(
+            node: node,
+            pluginName: type.defaultDisplayName,
+            fallbackBuiltInType: type
+        )
+        setDefaultPadFX(config, for: target)
+    }
+
+    /// Imposta come default un plugin AU (stato di default del plugin).
+    func setDefaultPadFXPlugin(_ component: AVAudioUnitComponent, for target: DefaultPadFXTarget) {
+        let desc = component.audioComponentDescription
+        let descData = AudioComponentDescriptorData(
+            componentType: desc.componentType,
+            componentSubType: desc.componentSubType,
+            componentManufacturer: desc.componentManufacturer
+        )
+        let isDefaultPadPlugin = Self.defaultPadConfig.componentDescription == descData
+        let config = FXSlotConfiguration(
+            builtInEffectRawValue: AuxEffectType.reverb.rawValue,
+            pluginName: component.name,
+            componentDescription: descData,
+            fullStateData: isDefaultPadPlugin ? Self.defaultPadConfig.fullStateData : nil
+        )
+        setDefaultPadFX(config, for: target)
+    }
+
+    /// Copia come default il PAD FX attualmente caricato su un canale
+    /// (plugin + stato + parametri, così come è regolato ora).
+    func setDefaultPadFXFromChannel(_ channelIndex: Int, for target: DefaultPadFXTarget) {
+        guard channelIndex >= 0 && channelIndex < channels.count else { return }
+        let channel = channels[channelIndex]
+        guard let config = captureOptionalFXSlotConfiguration(
+            node: channel.insertFXNode,
+            pluginName: channel.insertPluginName
+        ) else {
+            insertCleanupIsError = true
+            insertCleanupStatusMessage = "CH\(channelIndex + 1) non ha un PAD FX caricato da copiare."
+            return
+        }
+        setDefaultPadFX(config, for: target)
+        insertCleanupIsError = false
+        insertCleanupStatusMessage = "Default impostato da CH\(channelIndex + 1): '\(Self.displayName(for: config) ?? "")'."
+    }
+
+    func clearDefaultPadFX(for target: DefaultPadFXTarget) {
+        setDefaultPadFX(nil, for: target)
+    }
+
+    /// Scrive nel metadata.json del pack i PAD FX di default appena applicati,
+    /// così il pack non è più "nuovo": da qui in poi vale solo quello salvato
+    /// (se l'effetto viene rimosso, il brano resta senza effetto).
+    private func persistDefaultInsertsToNewPack(
+        folderURL: URL,
+        baseMetadata: StemPackMetadata,
+        inserts: [FXSlotConfiguration?]
+    ) {
+        var metadata = baseMetadata
+        metadata.padFX = nil
+        metadata.channelInsertFX = inserts
+        let metaURL = folderURL.appendingPathComponent("metadata.json")
+        if let idx = availablePacks.firstIndex(where: { $0.folderURL == folderURL }) {
+            availablePacks[idx].metadata = metadata
+        }
+        DispatchQueue.global(qos: .utility).async {
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try encoder.encode(metadata).write(to: metaURL, options: .atomic)
+            } catch {
+                print("[DEFAULT PAD FX WARN] Errore scrittura \(metaURL.path): \(error.localizedDescription)")
+            }
+        }
+    }
+
     func loadHighlightedPack(autoPlay: Bool = false) {
         loadStemPack(
             at: highlightedPackIndex,
@@ -7002,6 +7215,29 @@ class LiveStemBackend: ObservableObject {
         } else if let legacyPad = pack.metadata.padFX {
             for i in 0..<min(6, totalChannels) {
                 targetInsertConfigs[i] = legacyPad
+            }
+        }
+
+        // Default PAD FX (Settings): solo per un pack nuovo (importato o
+        // caricato per la prima volta, cioè senza PAD FX mai salvati).
+        // Viene subito scritto nel metadata.json: se poi l'effetto viene
+        // rimosso, il brano resta senza.
+        if savedInserts == nil && pack.metadata.padFX == nil {
+            ensureDefaultPadFXLoaded()
+            var applied = false
+            for i in 0..<totalChannels where targetInsertConfigs[i] == nil {
+                if let config = defaultPadFX(forChannel: i) {
+                    targetInsertConfigs[i] = config
+                    applied = true
+                    print("[CH\(i + 1) INSERT] Pack nuovo: applico il Default Pad FX.")
+                }
+            }
+            if applied {
+                persistDefaultInsertsToNewPack(
+                    folderURL: pack.folderURL,
+                    baseMetadata: pack.metadata,
+                    inserts: (0..<max(8, totalChannels)).map { $0 < totalChannels ? targetInsertConfigs[$0] : nil }
+                )
             }
         }
 
