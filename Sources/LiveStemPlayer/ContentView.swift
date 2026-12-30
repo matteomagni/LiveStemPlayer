@@ -122,7 +122,7 @@ struct HeaderView: View {
                             }
                         }
                     )
-                    .frame(width: 560, height: 440)
+                    .frame(width: 560, height: 630)
                 }
             }
 
@@ -451,6 +451,10 @@ struct SettingsModalView: View {
                         .lineLimit(2)
                 }
             }
+
+            Divider()
+
+            SessionRecordingSettingsView(recorder: backend.sessionRecorder)
 
             Spacer()
 

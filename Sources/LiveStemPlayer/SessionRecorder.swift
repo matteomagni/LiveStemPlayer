@@ -2,7 +2,7 @@ import Foundation
 import AVFoundation
 import Combine
 
-/// Registra l'uscita master (dopo il Master FX) in un file WAV.
+/// Registra l'uscita master (dopo il Master FX) in un file.
 ///
 /// Riceve l'audio dal tap già usato dai LED master: un nodo accetta un solo tap
 /// per bus. Il tap copia soltanto i campioni; conversione e disco stanno su una
@@ -22,7 +22,57 @@ final class SessionRecorder: ObservableObject {
     /// Protetto da `lock`: letto dal thread del tap, scritto dal main thread.
     private var activeTake: SessionTakeWriter?
 
-    static var recordingsDirectory: URL {
+    // MARK: - Impostazioni (valgono dalla registrazione successiva)
+
+    private static let formatDefaultsKey = "LiveStemPlayer.recordingFormat"
+    private static let directoryDefaultsKey = "LiveStemPlayer.recordingsDirectoryPath"
+
+    @Published var format = SessionRecordingFormat(
+        rawValue: UserDefaults.standard.string(forKey: SessionRecorder.formatDefaultsKey) ?? ""
+    ) ?? .wav {
+        didSet {
+            UserDefaults.standard.set(format.rawValue, forKey: Self.formatDefaultsKey)
+        }
+    }
+
+    /// Cartella scelta dall'utente; nil = predefinita.
+    @Published var customDirectory: URL? = UserDefaults.standard
+        .string(forKey: SessionRecorder.directoryDefaultsKey)
+        .map { URL(fileURLWithPath: $0, isDirectory: true) } {
+        didSet {
+            UserDefaults.standard.set(customDirectory?.path, forKey: Self.directoryDefaultsKey)
+        }
+    }
+
+    var recordingsDirectory: URL {
+        return customDirectory ?? Self.defaultDirectory
+    }
+
+    /// Falso se la cartella scelta non c'è più, es. disco esterno scollegato.
+    var isRecordingsDirectoryAvailable: Bool {
+        guard let custom = customDirectory else { return true }
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: custom.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+    }
+
+    /// Spazio libero sul disco della cartella e tempo registrabile stimato.
+    func availableSpace() -> (bytes: Int64, seconds: Double)? {
+        guard isRecordingsDirectoryAvailable else { return nil }
+        // La cartella predefinita nasce con la prima registrazione: prima di
+        // allora si interroga la cartella superiore che esiste.
+        var folder = recordingsDirectory
+        while !FileManager.default.fileExists(atPath: folder.path), folder.path != "/" {
+            folder.deleteLastPathComponent()
+        }
+        guard let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+              let bytes = values.volumeAvailableCapacity else { return nil }
+        // Il mixer interno lavora a 44,1 kHz.
+        let seconds = Double(bytes) / format.estimatedBytesPerSecond(sampleRate: 44_100)
+        return (Int64(bytes), seconds)
+    }
+
+    static var defaultDirectory: URL {
         let music = FileManager.default.urls(for: .musicDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser
         return music
@@ -43,12 +93,17 @@ final class SessionRecorder: ObservableObject {
         guard !isRecording else { return }
 
         let now = Date()
+        // Meglio una registrazione nella cartella predefinita che nessuna.
+        let directoryAvailable = isRecordingsDirectoryAvailable
         let take = SessionTakeWriter(
-            directory: Self.recordingsDirectory,
-            baseName: "Sessione \(Self.nameFormatter.string(from: now))"
+            directory: directoryAvailable ? recordingsDirectory : Self.defaultDirectory,
+            baseName: "Sessione \(Self.nameFormatter.string(from: now))",
+            format: format
         )
         startDate = now
-        errorMessage = nil
+        errorMessage = directoryAvailable
+            ? nil
+            : "Cartella scelta non trovata: registro in Musica/LiveStemPlayer/Registrazioni"
         lastRecordingURL = nil
 
         lock.lock()
