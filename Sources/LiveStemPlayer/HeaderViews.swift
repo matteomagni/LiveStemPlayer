@@ -63,7 +63,7 @@ struct StageHeaderView: View {
 
     /// Brano selezionato con Prec./Succ. o, se e' quello in onda, il successivo.
     private var nextLine: String {
-        let packs = backend.availablePacks
+        let packs = backend.setlistPacks
         let highlighted = backend.highlightedPackIndex
         guard packs.indices.contains(highlighted) else { return "" }
         if packs[highlighted].folderURL != backend.loadedPackURL {
@@ -166,13 +166,13 @@ struct StageSetlistView: View {
     private static let height: CGFloat = 46.0
 
     private var visibleRange: Range<Int> {
-        let count = backend.availablePacks.count
+        let count = backend.setlistPacks.count
         let start = max(0, min(backend.highlightedPackIndex - 2, count - Self.visibleCount))
         return start..<min(count, start + Self.visibleCount)
     }
 
     var body: some View {
-        let isEmpty = backend.availablePacks.isEmpty
+        let isEmpty = backend.setlistPacks.isEmpty
 
         return HStack(spacing: 6) {
             FlatButton(title: "Prec.", height: Self.height, isDisabled: isEmpty) {
@@ -209,7 +209,7 @@ struct StageSetlistView: View {
     }
 
     private func songButton(_ index: Int) -> some View {
-        let packs = backend.availablePacks
+        let packs = backend.setlistPacks
         let pack = packs.indices.contains(index) ? packs[index] : nil
         let isLoaded = pack != nil && pack?.folderURL == backend.loadedPackURL
         let isHighlighted = index == backend.highlightedPackIndex

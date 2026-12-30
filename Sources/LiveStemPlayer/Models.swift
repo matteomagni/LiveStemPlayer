@@ -282,6 +282,9 @@ struct StemPackItem: Identifiable {
     let folderURL: URL
     var metadata: StemPackMetadata
     var hasFrozenAudio: Bool = false
+
+    /// Nome della cartella: e' cosi' che le scalette indicano il pack.
+    var folderName: String { folderURL.lastPathComponent }
 }
 
 struct FrozenEQSignature: Codable, Equatable {

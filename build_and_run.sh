@@ -9,6 +9,7 @@ BIN_PATH="$OUT_DIR/LiveStemPlayer"
 INFO_PLIST_PATH="$OUT_DIR/Info.plist"
 SOURCES=(
   "Sources/LiveStemPlayer/Models.swift"
+  "Sources/LiveStemPlayer/Setlists.swift"
   "Sources/LiveStemPlayer/PerformanceDiagnostics.swift"
   "Sources/LiveStemPlayer/AudioChannel.swift"
   "Sources/LiveStemPlayer/SessionFileWriters.swift"
@@ -24,6 +25,7 @@ SOURCES=(
   "Sources/LiveStemPlayer/HeaderViews.swift"
   "Sources/LiveStemPlayer/MixerViews.swift"
   "Sources/LiveStemPlayer/ChannelPanelView.swift"
+  "Sources/LiveStemPlayer/SetlistViews.swift"
   "Sources/LiveStemPlayer/ContentView.swift"
   "Sources/LiveStemPlayer/main.swift"
 )
