@@ -780,6 +780,10 @@ class LiveStemBackend: ObservableObject {
     private var latencyCriticalActivity: NSObjectProtocol?
     private var isEngineRunning: Bool = false
     private var isReconfiguringAudioGraph: Bool = false
+    /// Falso fino al primo pack applicato: quello carica i suoi AUX. Dal secondo
+    /// in poi AUX1/AUX2 e i ritorni CH7/CH8 restano quelli in uso, così le code
+    /// di delay e riverbero non si interrompono.
+    private var hasAppliedFirstPack: Bool = false
     private var packLoadGeneration = UUID()
     private let packLoadGenerationLock = NSLock()
     private let packDecodeQueue = DispatchQueue(
@@ -1490,105 +1494,8 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
-        // EQ -> (Pre-Insert Top ->) Mute Gate (CH1-6 e CH8; CH8 riceve il ritorno FX2 su eqNode).
-        // CH7: EQ (uscita dell'FX AUX) -> (Pre-Insert ->) stadio PAD/Volume.
-        if let preNode = channel.preInsertFXNode {
-            let preInFmt = channel.preInsertInputFormat
-                ?? validatedPluginFormat(preNode.inputFormat(forBus: 0))
-            let preOutFmt = channel.preInsertOutputFormat
-                ?? validatedPluginFormat(preNode.outputFormat(forBus: 0))
-
-            engine.connect(
-                channel.eqNode,
-                to: channel.preInsertInputAdapter,
-                format: stereoFormat
-            )
-            engine.connect(
-                channel.preInsertInputAdapter,
-                to: preNode,
-                format: preInFmt
-            )
-            engine.connect(
-                preNode,
-                to: channel.preInsertOutputAdapter,
-                format: preOutFmt
-            )
-            if !isReturn {
-                engine.connect(
-                    channel.preInsertOutputAdapter,
-                    to: channel.muteGateMixer,
-                    format: stereoFormat
-                )
-            }
-        } else if !isReturn {
-            engine.connect(
-                channel.eqNode,
-                to: channel.muteGateMixer,
-                format: stereoFormat
-            )
-        }
-
-        // Sorgente dello stadio PAD/Volume: Mute Gate (CH1-6, CH8), EQ/Pre-Insert (CH7).
-        let insertStageSource: AVAudioNode
-        if isReturn {
-            insertStageSource = channel.preInsertFXNode != nil
-                ? channel.preInsertOutputAdapter
-                : channel.eqNode
-        } else {
-            insertStageSource = channel.muteGateMixer
-        }
-
-        // Routing seriale Insert FX (pre-fader e pre-AUX):
-        // sorgente -> (insertInputAdapter -> insertFXNode -> insertOutputAdapter ->) Fader Mixer
-        if let insertNode = channel.insertFXNode {
-            let inFmt = channel.insertInputFormat
-                ?? validatedPluginFormat(insertNode.inputFormat(forBus: 0))
-            let outFmt = channel.insertOutputFormat
-                ?? validatedPluginFormat(insertNode.outputFormat(forBus: 0))
-
-            // Mute Gate -> [wet: insertInputAdapter, dry: insertDryAdapter].
-            // ON/OFF del PAD = crossfade fra i due rami (vedi AudioChannelStrip).
-            engine.connect(
-                insertStageSource,
-                to: [
-                    AVAudioConnectionPoint(node: channel.insertInputAdapter, bus: 0),
-                    AVAudioConnectionPoint(node: channel.insertDryAdapter, bus: 0)
-                ],
-                fromBus: 0,
-                format: stereoFormat
-            )
-            engine.connect(
-                channel.insertInputAdapter,
-                to: insertNode,
-                format: inFmt
-            )
-            engine.connect(
-                insertNode,
-                to: channel.insertOutputAdapter,
-                format: outFmt
-            )
-            engine.connect(
-                channel.insertOutputAdapter,
-                to: channel.faderMixerNode,
-                fromBus: 0,
-                toBus: 0,
-                format: stereoFormat
-            )
-            engine.connect(
-                channel.insertDryAdapter,
-                to: channel.faderMixerNode,
-                fromBus: 0,
-                toBus: 1,
-                format: stereoFormat
-            )
-            channel.applyInsertBypassState()
-        } else {
-            engine.connect(
-                insertStageSource,
-                to: channel.faderMixerNode,
-                format: stereoFormat
-            )
-        }
+        connectPreInsertStage(channel)
+        connectInsertStage(channel)
 
         // CH1-6 e CH8: Fader Volume -> Filtro live -> Main + AUX1/AUX2.
         // Il filtro (Row 3) sta dopo l'Insert Pad FX: filtra anche la coda del PAD.
@@ -1670,6 +1577,174 @@ class LiveStemBackend: ObservableObject {
 
         // Ripristino livelli e bypass stato Insert FX.
         channel.syncAudioNodeVolumes()
+    }
+
+    /// Collega EQ -> (Pre-Insert) -> stadio successivo del canale.
+    private func connectPreInsertStage(_ channel: AudioChannelStrip) {
+        let isReturn = channel.hasAuxFXInStrip
+
+        // EQ -> (Pre-Insert Top ->) Mute Gate (CH1-6 e CH8; CH8 riceve il ritorno FX2 su eqNode).
+        // CH7: EQ (uscita dell'FX AUX) -> (Pre-Insert ->) stadio PAD/Volume.
+        if let preNode = channel.preInsertFXNode {
+            let preInFmt = channel.preInsertInputFormat
+                ?? validatedPluginFormat(preNode.inputFormat(forBus: 0))
+            let preOutFmt = channel.preInsertOutputFormat
+                ?? validatedPluginFormat(preNode.outputFormat(forBus: 0))
+
+            engine.connect(
+                channel.eqNode,
+                to: channel.preInsertInputAdapter,
+                format: stereoFormat
+            )
+            engine.connect(
+                channel.preInsertInputAdapter,
+                to: preNode,
+                format: preInFmt
+            )
+            engine.connect(
+                preNode,
+                to: channel.preInsertOutputAdapter,
+                format: preOutFmt
+            )
+            if !isReturn {
+                engine.connect(
+                    channel.preInsertOutputAdapter,
+                    to: channel.muteGateMixer,
+                    format: stereoFormat
+                )
+            }
+        } else if !isReturn {
+            engine.connect(
+                channel.eqNode,
+                to: channel.muteGateMixer,
+                format: stereoFormat
+            )
+        }
+    }
+
+    /// Collega lo stadio Insert Pad FX del canale fino al Fader Mixer.
+    private func connectInsertStage(_ channel: AudioChannelStrip) {
+        let isReturn = channel.hasAuxFXInStrip
+
+        // Sorgente dello stadio PAD/Volume: Mute Gate (CH1-6, CH8), EQ/Pre-Insert (CH7).
+        let insertStageSource: AVAudioNode
+        if isReturn {
+            insertStageSource = channel.preInsertFXNode != nil
+                ? channel.preInsertOutputAdapter
+                : channel.eqNode
+        } else {
+            insertStageSource = channel.muteGateMixer
+        }
+
+        // Routing seriale Insert FX (pre-fader e pre-AUX):
+        // sorgente -> (insertInputAdapter -> insertFXNode -> insertOutputAdapter ->) Fader Mixer
+        if let insertNode = channel.insertFXNode {
+            let inFmt = channel.insertInputFormat
+                ?? validatedPluginFormat(insertNode.inputFormat(forBus: 0))
+            let outFmt = channel.insertOutputFormat
+                ?? validatedPluginFormat(insertNode.outputFormat(forBus: 0))
+
+            // Mute Gate -> [wet: insertInputAdapter, dry: insertDryAdapter].
+            // ON/OFF del PAD = crossfade fra i due rami (vedi AudioChannelStrip).
+            engine.connect(
+                insertStageSource,
+                to: [
+                    AVAudioConnectionPoint(node: channel.insertInputAdapter, bus: 0),
+                    AVAudioConnectionPoint(node: channel.insertDryAdapter, bus: 0)
+                ],
+                fromBus: 0,
+                format: stereoFormat
+            )
+            engine.connect(
+                channel.insertInputAdapter,
+                to: insertNode,
+                format: inFmt
+            )
+            engine.connect(
+                insertNode,
+                to: channel.insertOutputAdapter,
+                format: outFmt
+            )
+            engine.connect(
+                channel.insertOutputAdapter,
+                to: channel.faderMixerNode,
+                fromBus: 0,
+                toBus: 0,
+                format: stereoFormat
+            )
+            engine.connect(
+                channel.insertDryAdapter,
+                to: channel.faderMixerNode,
+                fromBus: 0,
+                toBus: 1,
+                format: stereoFormat
+            )
+            channel.applyInsertBypassState()
+        } else {
+            engine.connect(
+                insertStageSource,
+                to: channel.faderMixerNode,
+                format: stereoFormat
+            )
+        }
+    }
+
+    /// Ricollega a motore acceso solo gli stadi Pre-Insert / PAD di CH1-6 i cui
+    /// plugin sono appena cambiati. AUX, master e gli altri canali non vengono
+    /// toccati, quindi le code di delay e riverbero continuano. Ogni modifica
+    /// sta a monte di un mixer (Mute Gate o Fader Mixer), come richiede
+    /// AVAudioEngine per i cambi a motore acceso. Va chiamato a player fermi.
+    private func rewireRunningChannel(
+        _ channel: AudioChannelStrip,
+        preInsertChanged: Bool,
+        insertChanged: Bool
+    ) {
+        func disconnectOutputs(_ nodes: [AVAudioNode]) {
+            for node in nodes where node.engine === engine {
+                engine.disconnectNodeOutput(node)
+            }
+        }
+
+        func attachIfNeeded(_ nodes: [AVAudioNode]) {
+            for node in nodes where node.engine !== engine {
+                engine.attach(node)
+            }
+        }
+
+        if preInsertChanged {
+            disconnectOutputs([
+                channel.eqNode,
+                channel.preInsertInputAdapter,
+                channel.preInsertOutputAdapter
+            ])
+            if let node = channel.preInsertFXNode {
+                attachIfNeeded([channel.preInsertInputAdapter, node, channel.preInsertOutputAdapter])
+            }
+            connectPreInsertStage(channel)
+            channel.preInsertInputAdapter.outputVolume = 1.0
+            channel.preInsertOutputAdapter.outputVolume = 1.0
+            channel.applyPreInsertBypassState()
+        }
+
+        if insertChanged {
+            disconnectOutputs([
+                channel.muteGateMixer,
+                channel.insertInputAdapter,
+                channel.insertOutputAdapter,
+                channel.insertDryAdapter
+            ])
+            if let node = channel.insertFXNode {
+                attachIfNeeded([
+                    channel.insertInputAdapter,
+                    node,
+                    channel.insertOutputAdapter,
+                    channel.insertDryAdapter
+                ])
+            }
+            connectInsertStage(channel)
+            channel.insertInputAdapter.outputVolume = 1.0
+            channel.applyInsertBypassState()
+        }
     }
 
     private func validatedPluginFormat(_ candidate: AVAudioFormat) -> AVAudioFormat {
@@ -7456,6 +7531,14 @@ class LiveStemBackend: ObservableObject {
 
         let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
 
+        // Cambio di pack: AUX e ritorni CH7/CH8 restano quelli in uso.
+        let keepsAuxInUse = hasAppliedFirstPack
+        if keepsAuxInUse {
+            for i in stemChannelCount..<totalChannels {
+                targetInsertConfigs[i] = nil
+            }
+        }
+
         for i in 0..<stemChannelCount {
             beginPluginLoadIfNeeded(
                 config: targetPreInsertConfigs[i],
@@ -7495,7 +7578,7 @@ class LiveStemBackend: ObservableObject {
             lock.unlock()
         }
 
-        // AUX: quello salvato nel pack, poi il default di Settings, poi quello di fabbrica.
+        // AUX (solo al primo pack della sessione): quello salvato nel pack, poi il default di Settings, poi quello di fabbrica.
         ensureDefaultPadFXLoaded()
         let chosenAux1Config = pack.metadata.aux1FX ?? defaultAux1FX
         let chosenAux2Config = pack.metadata.aux2FX ?? defaultAux2FX
@@ -7503,7 +7586,7 @@ class LiveStemBackend: ObservableObject {
         let targetAux2Config = chosenAux2Config ?? Self.defaultAux2Config
 
         beginPluginLoadIfNeeded(
-            config: targetAux1Config,
+            config: keepsAuxInUse ? nil : targetAux1Config,
             currentCustomNode: aux1CustomFXNode,
             engineSampleRate: engineSampleRate,
             group: group
@@ -7514,7 +7597,7 @@ class LiveStemBackend: ObservableObject {
         }
 
         beginPluginLoadIfNeeded(
-            config: targetAux2Config,
+            config: keepsAuxInUse ? nil : targetAux2Config,
             currentCustomNode: aux2CustomFXNode,
             engineSampleRate: engineSampleRate,
             group: group
@@ -7557,6 +7640,8 @@ class LiveStemBackend: ObservableObject {
                 self.isApplyingPackConfigurationState = true
                 let savedChannels = pack.metadata.channelSettings
                 for i in 0..<self.channels.count {
+                    // Gain/EQ/PAD dei ritorni AUX: cambiarli altererebbe la coda.
+                    if keepsAuxInUse && i >= stemChannelCount { continue }
                     let ch = self.channels[i]
 
                     if i < savedChannels.count {
@@ -7655,7 +7740,7 @@ class LiveStemBackend: ObservableObject {
                     self.resolveOptionalSlotPlan(
                         config: targetInsertConfigs[i],
                         currentNode: self.channels[i].insertFXNode,
-                        shouldClearWhenNil: hasNewInsertSchema,
+                        shouldClearWhenNil: hasNewInsertSchema && !(keepsAuxInUse && i >= stemChannelCount),
                         candidate: insertCandidates[i]
                     )
                 }
@@ -7668,14 +7753,14 @@ class LiveStemBackend: ObservableObject {
                 )
 
                 let aux1Plan = self.resolveSlotPlan(
-                    config: targetAux1Config,
+                    config: keepsAuxInUse ? nil : targetAux1Config,
                     currentBuiltInType: self.aux1EffectType,
                     currentCustomNode: self.aux1CustomFXNode,
                     candidate: aux1Candidate
                 )
 
                 let aux2Plan = self.resolveSlotPlan(
-                    config: targetAux2Config,
+                    config: keepsAuxInUse ? nil : targetAux2Config,
                     currentBuiltInType: self.aux2EffectType,
                     currentCustomNode: self.aux2CustomFXNode,
                     candidate: aux2Candidate
@@ -7729,13 +7814,16 @@ class LiveStemBackend: ObservableObject {
                 var aux1FxMs = 0.0
                 var aux2FxMs = 0.0
 
+                // A motore acceso le code AUX continuano a suonare durante il cambio.
+                let keepsEngineRunning = keepsAuxInUse && self.engine.isRunning
+
                 let applyMutations = {
                     let t0 = HostTimeClock.nowTicks()
                     for i in 0..<preInsertPlans.count {
-                        self.applyResolvedSlotPlan(preInsertPlans[i], slot: .channelPreInsert(i))
+                        self.applyResolvedSlotPlan(preInsertPlans[i], slot: .channelPreInsert(i), engineKeepsRunning: keepsEngineRunning)
                     }
                     for i in 0..<insertPlans.count {
-                        self.applyResolvedSlotPlan(insertPlans[i], slot: .channelInsert(i))
+                        self.applyResolvedSlotPlan(insertPlans[i], slot: .channelInsert(i), engineKeepsRunning: keepsEngineRunning)
                     }
                     let t1 = HostTimeClock.nowTicks()
                     self.applyResolvedSlotPlan(masterPlan, slot: .master)
@@ -7751,7 +7839,14 @@ class LiveStemBackend: ObservableObject {
                     aux2FxMs = HostTimeClock.milliseconds(from: t3, to: t4)
                 }
 
-                if needsGraphRebuild {
+                if keepsEngineRunning {
+                    if self.isPlaying { self.stopAll() }
+                    self.applyPackPluginsWithEngineRunning(
+                        preInsertPlans: preInsertPlans,
+                        insertPlans: insertPlans,
+                        mutation: applyMutations
+                    )
+                } else if needsGraphRebuild {
                     self.performAudioGraphUpdate(resumeIfPlaying: false) {
                         applyMutations()
                     }
@@ -7763,6 +7858,17 @@ class LiveStemBackend: ObservableObject {
                     self.startEngine()
                 } else {
                     applyMutations()
+                    self.startEngine()
+                }
+                self.hasAppliedFirstPack = true
+
+                // A motore acceso i plugin rimasti al loro posto sono già a posto:
+                // lo stato va riapplicato solo a quelli appena inseriti.
+                let preInsertConfigsToReapply = targetPreInsertConfigs.enumerated().map { i, config -> FXSlotConfiguration? in
+                    (keepsEngineRunning && !preInsertPlans[i].requiresGraphRebuild) ? nil : config
+                }
+                let insertConfigsToReapply = targetInsertConfigs.enumerated().map { i, config -> FXSlotConfiguration? in
+                    (keepsEngineRunning && !insertPlans[i].requiresGraphRebuild) ? nil : config
                 }
                 // Alcuni plugin (es. compressori Pre-Insert) azzerano i parametri quando
                 // l'engine li inizializza dopo l'attach: riapplica lo stato salvato a grafo pronto.
@@ -7772,14 +7878,16 @@ class LiveStemBackend: ObservableObject {
                         return
                     }
                     self.reapplySavedPluginStatesAfterPackLoad(
-                        preInsertConfigs: targetPreInsertConfigs,
-                        insertConfigs: targetInsertConfigs,
+                        preInsertConfigs: preInsertConfigsToReapply,
+                        insertConfigs: insertConfigsToReapply,
                         masterConfig: nil, // Master FX: impostazione di sessione
-                        aux1Config: chosenAux1Config,
-                        aux2Config: chosenAux2Config
+                        aux1Config: keepsAuxInUse ? nil : chosenAux1Config,
+                        aux2Config: keepsAuxInUse ? nil : chosenAux2Config
                     )
                 }
-                if chosenAux2Config == nil {
+                if keepsAuxInUse {
+                    // AUX2 invariato: niente da riallineare.
+                } else if chosenAux2Config == nil {
                     if let aux2Node = self.aux2CustomFXNode,
                        let defaultDesc = Self.defaultAux2Config.componentDescription,
                        self.descriptorMatches(aux2Node, defaultDesc) {
@@ -7868,6 +7976,18 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
+    /// Vero se il plugin è già esattamente nello stato salvato (parametri e
+    /// ClassInfo): riapplicarlo costerebbe tempo e potrebbe troncarne la coda.
+    private func isAlreadyInSavedState(_ data: Data?, parameterValues: [String: Float]?, on audioUnit: AVAudioUnit) -> Bool {
+        guard liveParametersMatch(parameterValues, on: audioUnit) else { return false }
+        guard let data = data else { return true }
+        guard let saved = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any],
+              let live = readLiveStateDictionary(for: audioUnit) else {
+            return false
+        }
+        return (saved as NSDictionary).isEqual(to: live)
+    }
+
     private func reapplySavedPluginStateIfMatching(
         _ config: FXSlotConfiguration?,
         to node: AVAudioUnit?
@@ -7918,9 +8038,53 @@ class LiveStemBackend: ObservableObject {
         }
     }
 
+    /// Applica i plugin di CH1-6 del nuovo pack senza fermare l'engine.
+    /// Se il routing risultante non è valido ripiega sulla ricostruzione
+    /// completa (coda troncata, ma audio funzionante).
+    private func applyPackPluginsWithEngineRunning(
+        preInsertPlans: [ResolvedFXSlotPlan],
+        insertPlans: [ResolvedFXSlotPlan],
+        mutation: () -> Void
+    ) {
+        let changedChannels = channels.filter {
+            preInsertPlans[$0.index].requiresGraphRebuild || insertPlans[$0.index].requiresGraphRebuild
+        }
+
+        // La coda di un PAD che viene sostituito sfuma in ~25 ms: un taglio netto
+        // farebbe un click che il delay di AUX2 ripeterebbe.
+        var needsFade = false
+        for channel in changedChannels where insertPlans[channel.index].requiresGraphRebuild {
+            if channel.fadeOutInsertBeforeSwap() { needsFade = true }
+        }
+        if needsFade { Thread.sleep(forTimeInterval: 0.035) }
+
+        isReconfiguringAudioGraph = true
+        for channel in changedChannels {
+            channel.removeMeterTap()
+        }
+        mutation()
+        for channel in changedChannels {
+            rewireRunningChannel(
+                channel,
+                preInsertChanged: preInsertPlans[channel.index].requiresGraphRebuild,
+                insertChanged: insertPlans[channel.index].requiresGraphRebuild
+            )
+            channel.installMeterTap()
+        }
+        isReconfiguringAudioGraph = false
+
+        if !changedChannels.allSatisfy({ isChannelLocalGraphValid($0) }) {
+            print("[AUDIO GRAPH] Cambio a motore acceso non riuscito, ricostruzione completa.")
+            performAudioGraphUpdate(resumeIfPlaying: false) {}
+        } else {
+            startEngine()
+        }
+    }
+
     private func applyResolvedSlotPlan(
         _ plan: ResolvedFXSlotPlan,
-        slot: AuxPluginSlot
+        slot: AuxPluginSlot,
+        engineKeepsRunning: Bool = false
     ) {
         switch slot {
         case .channelPreInsert(let index):
@@ -7941,7 +8105,16 @@ class LiveStemBackend: ObservableObject {
 
             case .keepExistingAndApplyState(let stateData, let builtInParameters, let parameterValues):
                 if let target = channel.preInsertFXNode {
-                    applyFullState(stateData, to: target, parameterValues: parameterValues)
+                    // A motore acceso niente reset(): il plugin sta suonando.
+                    if !engineKeepsRunning ||
+                        !isAlreadyInSavedState(stateData, parameterValues: parameterValues, on: target) {
+                        applyFullState(
+                            stateData,
+                            to: target,
+                            parameterValues: parameterValues,
+                            resetAfterApply: !engineKeepsRunning
+                        )
+                    }
                     applyBuiltInFXParameters(builtInParameters, to: target)
                     channel.applyPreInsertBypassState()
                 }
@@ -7997,7 +8170,16 @@ class LiveStemBackend: ObservableObject {
 
             case .keepExistingAndApplyState(let stateData, let builtInParameters, let parameterValues):
                 if let target = channel.insertFXNode {
-                    applyFullState(stateData, to: target, parameterValues: parameterValues)
+                    // A motore acceso niente reset(): il plugin sta suonando.
+                    if !engineKeepsRunning ||
+                        !isAlreadyInSavedState(stateData, parameterValues: parameterValues, on: target) {
+                        applyFullState(
+                            stateData,
+                            to: target,
+                            parameterValues: parameterValues,
+                            resetAfterApply: !engineKeepsRunning
+                        )
+                    }
                     applyBuiltInFXParameters(builtInParameters, to: target)
                     channel.applyInsertBypassState()
                 }

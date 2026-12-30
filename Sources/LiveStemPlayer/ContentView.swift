@@ -166,7 +166,7 @@ struct SettingsModalView: View {
                             .font(.system(size: 12, weight: .bold))
                             .padding(.top, 4)
 
-                        Text("Effetti caricati all'avvio e negli stempack che non hanno ancora AUX salvati.")
+                        Text("Effetti caricati all'avvio. Il primo stempack può caricare i suoi AUX; ai cambi successivi restano quelli in uso.")
                             .font(.system(size: 10))
                             .foregroundColor(Color.secondary)
                             .lineLimit(2)
