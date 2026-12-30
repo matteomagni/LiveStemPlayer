@@ -141,6 +141,30 @@ struct ChannelEQSettings: Codable {
     }
 }
 
+/// Curva dei fader di canale: come la posizione (0-1) diventa volume.
+/// Gli estremi sono uguali in tutte: 0 = silenzio, 1 = volume pieno.
+enum FaderCurve: String, CaseIterable {
+    /// Da mixer: meta' corsa = -12 dB.
+    case gradual
+    /// Da cut: il suono entra subito, meta' corsa = -2,5 dB.
+    case fast
+
+    var displayName: String {
+        switch self {
+        case .gradual: return "Graduale"
+        case .fast: return "Rapida"
+        }
+    }
+
+    func gain(at position: Float) -> Float {
+        let x = min(1.0, max(0.0, position))
+        switch self {
+        case .gradual: return x * x
+        case .fast: return 1.0 - (1.0 - x) * (1.0 - x)
+        }
+    }
+}
+
 /// Punto di misura dei meter di canale.
 /// PRE: segnale appena entra nella strip (uscita player / ritorno AUX).
 /// POST: dopo Gain + EQ + Pre-Insert + Insert Pad FX (pre-fader).
