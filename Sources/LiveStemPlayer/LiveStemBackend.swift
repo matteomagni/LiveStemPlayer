@@ -606,6 +606,7 @@ class LiveStemBackend: ObservableObject {
             guard operatingMode != oldValue else { return }
             applyEffectiveMeterTapPoint()
             applyInsertBypassPolicy()
+            stemSeparator.setPaused(operatingMode == .liveSet)
         }
     }
     @Published private(set) var isFreezingPack: Bool = false
@@ -734,6 +735,14 @@ class LiveStemBackend: ObservableObject {
 
     /// Registrazione dell'uscita master (tasto REC / Record Arm).
     let sessionRecorder = SessionRecorder()
+
+    private(set) lazy var stemSeparator: StemSeparator = {
+        let separator = StemSeparator()
+        separator.packsRootProvider = { [weak self] in self?.resolveStemPacksDirectory() }
+        separator.onPackReady = { [weak self] _ in self?.scanStemPacksWhenIdle() }
+        separator.setPaused(self.operatingMode == .liveSet)
+        return separator
+    }()
 
     private var meterTimer: Timer?
     private var uiTimerTickCounter: Int = 0
@@ -925,6 +934,7 @@ class LiveStemBackend: ObservableObject {
 
         removeMasterMeterTap()
         sessionRecorder.stopAndWait()
+        stemSeparator.shutdown()
         for channel in channels {
             channel.removeMeterTap()
         }
@@ -3792,6 +3802,17 @@ class LiveStemBackend: ObservableObject {
     func scanAndLoadInitialStemPack() {
         scanStemPacks()
         highlightedPackIndex = 0
+    }
+
+    /// Riscansiona appena il pack in caricamento o in freeze ha finito.
+    private func scanStemPacksWhenIdle() {
+        guard !isLoadingPack && !isFreezingPack else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.scanStemPacksWhenIdle()
+            }
+            return
+        }
+        scanStemPacks()
     }
 
     func scanStemPacks() {

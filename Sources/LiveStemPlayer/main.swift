@@ -33,6 +33,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard backend.stemSeparator.isBusy else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Separazione in stem in corso"
+        alert.informativeText = "Se esci, il brano in corso e la coda vanno persi."
+        alert.addButton(withTitle: "Continua a separare")
+        alert.addButton(withTitle: "Esci")
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         backend.shutdown()
     }
