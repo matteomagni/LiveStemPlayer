@@ -42,10 +42,15 @@ struct StemSeparationView: View {
 
     private var currentJobRow: some View {
         HStack(spacing: 4) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(separator.currentJob?.name ?? "")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(separator.currentJob?.name ?? "")
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text("\(Int(separator.progress * 100))%")
+                }
+                .font(.system(size: 9.5, weight: .semibold))
+                progressBar
                 Text(separator.isPaused ? "In pausa durante il Live-Set" : separator.progressText)
                     .font(.system(size: 9.5))
                     .foregroundColor(separator.isPaused ? .orange : .secondary)
@@ -54,6 +59,21 @@ struct StemSeparationView: View {
             Spacer(minLength: 0)
             removeButton { self.separator.cancelCurrent() }
         }
+    }
+
+    // ProgressView esiste solo da macOS 11.
+    private var progressBar: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(Color.secondary.opacity(0.2))
+                Rectangle()
+                    .fill(self.separator.isPaused ? Color.orange : Color.blue)
+                    .frame(width: geo.size.width * CGFloat(self.separator.progress))
+            }
+            .cornerRadius(2.5)
+        }
+        .frame(height: 5)
     }
 
     private func removeButton(_ action: @escaping () -> Void) -> some View {

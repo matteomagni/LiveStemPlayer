@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separa un brano in 4 stem (bass, drums, other, vocals) con BS-RoFormer SW.
+"""Separa un brano in 4 stem (drums, bass, other, vocals) con BS-RoFormer SW.
 
 Uso:
   venv/bin/python separa4.py brano.wav cartella_uscita [--overlap 0.15] [--models models]
@@ -20,8 +20,9 @@ from bs_roformer.bs_roformer import BSRoformer
 SR = 44100
 CHUNK = 588800                      # 13,35 s: la lunghezza prevista dal modello
 SLUG = "roformer-model-bs-roformer-sw-by-jarredou"
-OUT = {"bass": ["bass"], "drums": ["drums"],
-       "other": ["other", "guitar", "piano"], "vocals": ["vocals"]}
+# Il numero decide il canale: l'app assegna i file in ordine alfabetico.
+OUT = {"1 drums": ["drums"], "2 bass": ["bass"],
+       "3 other": ["other", "guitar", "piano"], "4 vocals": ["vocals"]}
 
 
 def in_groups(module, size):
@@ -68,6 +69,17 @@ def separate(model, mix, groups, overlap):
     ramp = torch.linspace(0, 1, fade + 2)[1:-1]
     acc = torch.zeros(len(groups), 2, total)
     weight = torch.zeros(total)
+    # Un blocco dura minuti: l'avanzamento arriva a ogni strato del modello.
+    # L'app legge le righe "Avanzamento".
+    steps = [m for layer in model.layers for m in layer]
+    done = [0]
+
+    def on_step(*_):
+        done[0] += 1
+        print("Avanzamento %.4f" % (done[0] / (len(steps) * len(starts))), flush=True)
+
+    hooks = [m.register_forward_hook(on_step) for m in steps]
+    print("Blocco 1/%d, calcolo il tempo residuo..." % len(starts), flush=True)
     times, t0 = [], time.time()
     for n, s in enumerate(starts):
         part = mix[:, s:s + CHUNK]
@@ -88,6 +100,8 @@ def separate(model, mix, groups, overlap):
         t0 = time.time()
         left = float(np.median(times)) * (len(starts) - n - 1)
         print("Blocco %d/%d, mancano circa %.0f min" % (n + 1, len(starts), left / 60), flush=True)
+    for h in hooks:
+        h.remove()
     return acc / weight
 
 

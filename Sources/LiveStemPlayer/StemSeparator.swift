@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-/// Separa brani in 4 stem (bass, drums, other, vocals) lanciando
+/// Separa brani in 4 stem (drums, bass, other, vocals) lanciando
 /// separa4.py come processo esterno a bassa priorità, un brano alla
 /// volta. Ogni brano finito diventa un nuovo stem pack.
 ///
@@ -16,12 +16,15 @@ final class StemSeparator: ObservableObject {
         let name: String
     }
 
-    static let stemNames = ["bass", "drums", "other", "vocals"]
+    /// File prodotti da separa4.py. Il numero li mette sui canali 1-4.
+    static let stemNames = ["1 drums", "2 bass", "3 other", "4 vocals"]
     static let songExtensions = ["wav", "aif", "aiff", "mp3", "m4a", "flac"]
 
     @Published private(set) var currentJob: Job? = nil
     @Published private(set) var queuedJobs: [Job] = []
     @Published private(set) var progressText: String = ""
+    /// Avanzamento del brano in corso, da 0 a 1.
+    @Published private(set) var progress: Double = 0
     @Published private(set) var isPaused: Bool = false
     @Published private(set) var message: String? = nil
     @Published private(set) var messageIsError: Bool = false
@@ -204,6 +207,7 @@ final class StemSeparator: ObservableObject {
         self.process = process
         currentJob = job
         progressText = "Preparazione..."
+        progress = 0
         if sleepActivity == nil {
             // Il Mac non va in stop da solo durante una coda notturna.
             sleepActivity = ProcessInfo.processInfo.beginActivity(
@@ -221,6 +225,12 @@ final class StemSeparator: ObservableObject {
         for line in lines {
             let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { continue }
+            if clean.hasPrefix("Avanzamento ") {
+                if let value = Double(clean.dropFirst("Avanzamento ".count)) {
+                    progress = min(max(value, 0), 1)
+                }
+                continue
+            }
             lastLine = clean
             if clean.hasPrefix("Blocco "), !isCancellingCurrent {
                 progressText = clean
