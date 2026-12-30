@@ -92,84 +92,33 @@ extension LiveStemBackend {
     }
 }
 
-// MARK: - Header: titolo pack + tempo rimanente + RWND/FFWD
+// MARK: - Tempo rimanente
 
-/// Titolo del pack caricato e mini-trasporto [◀◀ 10] -02:15 [10 ▶▶].
-/// Il contatore ha un suo timer e un suo @State, così ad ogni tick si ridisegna
-/// solo il testo del tempo (larghezza fissa, nessun re-layout dell'header).
-struct PackTitleAndClockView: View {
-    @ObservedObject var backend: LiveStemBackend
-
-    private static let jumpSeconds: Double = 10
-
-    var body: some View {
-        let canJump = backend.hasAnyLoadedStem && !backend.isLoadingPack
-
-        return HStack(spacing: 8) {
-            Text(backend.loadedPackURL == nil ? "Nessun pack" : backend.loadedPackName)
-                .font(.system(size: 12.5, weight: .bold))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: 340, alignment: .leading)
-
-            HStack(spacing: 3) {
-                jumpButton(title: "◀◀ 10", disabled: !canJump) {
-                    backend.jumpTransport(bySeconds: -Self.jumpSeconds)
-                }
-
-                TransportRemainingTimeView(backend: backend)
-
-                jumpButton(title: "10 ▶▶", disabled: !canJump) {
-                    backend.jumpTransport(bySeconds: Self.jumpSeconds)
-                }
-            }
-            .padding(3)
-            .background(Color.secondary.opacity(0.08))
-            .cornerRadius(6)
-        }
-    }
-
-    private func jumpButton(
-        title: String,
-        disabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(Color.primary)
-                .lineLimit(1)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color.secondary.opacity(0.16))
-                .cornerRadius(5)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainButtonStyle())
-        .disabled(disabled)
-        .opacity(disabled ? 0.45 : 1.0)
-    }
-}
-
+/// Ha un suo timer e un suo @State: ad ogni tick si ridisegna solo il testo
+/// (larghezza fissa, nessun re-layout della barra).
 struct TransportRemainingTimeView: View {
     // Non osservato: il backend pubblica spesso e non serve ridisegnare il
     // contatore per ogni cambio; ci pensa il timer qui sotto.
     let backend: LiveStemBackend
+    let fontSize: CGFloat
 
     @State private var text: String = "--:--"
     @State private var isNearEnd: Bool = false
 
-    // Un solo timer condiviso (statico) per non ricrearlo ad ogni init della view.
-    private static let ticker = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
+    // Un timer per ogni istanza (in @State, quindi non ricreato ad ogni init).
+    // Condiviso tra le istanze si fermava: passando da Prepare a Live-Set la
+    // vista viene sostituita, resta senza iscritti e autoconnect() lo spegne.
+    @State private var ticker = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Text(text)
-            .font(.system(size: 13, weight: .bold, design: .monospaced))
-            .foregroundColor(isNearEnd ? Color.red : Color.primary)
+            .font(Font.system(size: fontSize, weight: .semibold).monospacedDigit())
+            .foregroundColor(isNearEnd ? Theme.red : Theme.text)
             .lineLimit(1)
-            .frame(width: 66, alignment: .center)
+            .minimumScaleFactor(0.5)
+            .frame(width: fontSize * 3.7, alignment: .center)
             .onAppear(perform: refresh)
-            .onReceive(Self.ticker) { _ in
+            .onReceive(ticker) { _ in
                 self.refresh()
             }
     }
