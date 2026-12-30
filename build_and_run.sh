@@ -19,6 +19,11 @@ SOURCES=(
   "Sources/LiveStemPlayer/TransportClock.swift"
   "Sources/LiveStemPlayer/SessionRecordView.swift"
   "Sources/LiveStemPlayer/StemSeparationView.swift"
+  "Sources/LiveStemPlayer/Theme.swift"
+  "Sources/LiveStemPlayer/EQCurve.swift"
+  "Sources/LiveStemPlayer/HeaderViews.swift"
+  "Sources/LiveStemPlayer/MixerViews.swift"
+  "Sources/LiveStemPlayer/ChannelPanelView.swift"
   "Sources/LiveStemPlayer/ContentView.swift"
   "Sources/LiveStemPlayer/main.swift"
 )

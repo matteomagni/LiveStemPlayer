@@ -4,7 +4,7 @@ A description of this package.
 
 ## Separazione in stem
 
-"Separa in stem..." (colonna Playlist) chiede un brano e un titolo, e crea uno
+"Separa in stem..." (menu "+ Brano" della Scaletta) chiede un brano e un titolo, e crea uno
 stempack a 4 tracce (drums, bass, other, vocals sui canali 1-4) con il modello BS-RoFormer SW.
 
 La prima build con `build_and_run.sh` prepara Python e modello accanto all'app
