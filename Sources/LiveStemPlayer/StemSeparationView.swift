@@ -7,10 +7,13 @@ struct StemSeparationView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button(action: pickSong) {
-                Text(separator.isBusy ? "Separa un altro brano..." : "Separa in stem...")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .frame(maxWidth: .infinity)
+            // In Live-Set (separazione in pausa) il pulsante non serve.
+            if !separator.isPaused {
+                Button(action: pickSong) {
+                    Text(separator.isBusy ? "Separa un altro brano..." : "Separa in stem...")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
             }
 
             if separator.currentJob != nil {
