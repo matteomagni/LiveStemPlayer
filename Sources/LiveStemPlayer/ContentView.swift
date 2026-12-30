@@ -2716,6 +2716,10 @@ struct LeftTrackLoaderView: View {
                 }
             }
 
+            SessionRecordView(recorder: backend.sessionRecorder) {
+                self.backend.toggleSessionRecording()
+            }
+
             Button(action: {
                 backend.loadHighlightedPack(autoPlay: false)
             }) {
@@ -2735,7 +2739,7 @@ struct LeftTrackLoaderView: View {
             .buttonStyle(PlainButtonStyle())
             .disabled(backend.isLoadingPack || backend.availablePacks.isEmpty)
 
-            Text("Solo (N107) · TAP BPM")
+            Text("Solo: TAP BPM · Rec Arm: REC")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundColor(.orange)
                 .frame(maxWidth: .infinity)

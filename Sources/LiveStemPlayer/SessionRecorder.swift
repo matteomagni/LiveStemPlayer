@@ -1,0 +1,155 @@
+import Foundation
+import AVFoundation
+import Combine
+
+/// Registra l'uscita master (dopo il Master FX) in un file WAV.
+///
+/// Riceve l'audio dal tap già usato dai LED master: un nodo accetta un solo tap
+/// per bus. Il tap copia soltanto i campioni; conversione e disco stanno su una
+/// coda dedicata, così un disco lento non tocca né l'audio né la GUI.
+///
+/// È un ObservableObject separato dal backend: avviare o fermare la
+/// registrazione ridisegna solo il tasto REC.
+final class SessionRecorder: ObservableObject {
+    @Published private(set) var isRecording = false
+    @Published private(set) var lastRecordingURL: URL?
+    @Published private(set) var errorMessage: String?
+    /// Inizio della registrazione in corso, per il contatore.
+    private(set) var startDate: Date?
+
+    private let writeQueue = DispatchQueue(label: "com.livestemplayer.sessionrecorder", qos: .utility)
+    private let lock = NSLock()
+    /// Protetto da `lock`: letto dal thread del tap, scritto dal main thread.
+    private var activeTake: SessionTakeWriter?
+
+    static var recordingsDirectory: URL {
+        let music = FileManager.default.urls(for: .musicDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+        return music
+            .appendingPathComponent("LiveStemPlayer", isDirectory: true)
+            .appendingPathComponent("Registrazioni", isDirectory: true)
+    }
+
+    private static let nameFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        return formatter
+    }()
+
+    // MARK: - Main thread
+
+    func start() {
+        guard !isRecording else { return }
+
+        let now = Date()
+        let take = SessionTakeWriter(
+            directory: Self.recordingsDirectory,
+            baseName: "Sessione \(Self.nameFormatter.string(from: now))"
+        )
+        startDate = now
+        errorMessage = nil
+        lastRecordingURL = nil
+
+        lock.lock()
+        activeTake = take
+        lock.unlock()
+
+        isRecording = true
+        print("[REC] Registrazione avviata")
+    }
+
+    func stop() {
+        guard let take = detachActiveTake() else { return }
+        isRecording = false
+        startDate = nil
+
+        // Accodato dopo tutti i blocchi già consegnati dal tap.
+        writeQueue.async {
+            take.close()
+            let url = take.urls.first
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !self.isRecording else { return }
+                self.lastRecordingURL = url
+                if let url = url {
+                    print("[REC] Registrazione salvata: \(url.path)")
+                } else if self.errorMessage == nil {
+                    self.errorMessage = "Nessun audio registrato"
+                }
+            }
+        }
+    }
+
+    /// Chiusura dell'app: aspetta che il file sia completo su disco.
+    func stopAndWait() {
+        let take = detachActiveTake()
+        writeQueue.sync {
+            take?.close()
+        }
+    }
+
+    private func detachActiveTake() -> SessionTakeWriter? {
+        lock.lock()
+        defer { lock.unlock() }
+        let take = activeTake
+        activeTake = nil
+        return take
+    }
+
+    private func handleWriteFailure(_ error: Error, take: SessionTakeWriter) {
+        lock.lock()
+        let isCurrent = activeTake === take
+        if isCurrent { activeTake = nil }
+        lock.unlock()
+        // Blocchi ancora in coda dopo il primo errore: già gestito.
+        guard isCurrent else { return }
+
+        take.close()
+        let url = take.urls.first
+        print("[REC ERROR] \(error.localizedDescription)")
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.isRecording = false
+            self.startDate = nil
+            self.lastRecordingURL = url
+            self.errorMessage = "REC interrotto. \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Thread del tap
+
+    func process(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let take = activeTake else { return }
+
+        let frames = Int(buffer.frameLength)
+        let channelCount = Int(buffer.format.channelCount)
+        guard frames > 0, channelCount > 0, let data = buffer.floatChannelData else { return }
+
+        let left = Self.copy(data[0], frames: frames, stride: buffer.stride)
+        let right = channelCount > 1
+            ? Self.copy(data[1], frames: frames, stride: buffer.stride)
+            : left
+        let sampleRate = buffer.format.sampleRate
+        let hostSeconds: Double? = when.isHostTimeValid
+            ? AVAudioTime.seconds(forHostTime: when.hostTime)
+            : nil
+
+        // Accodato dentro il lock: STOP non può infilarsi prima di questo blocco.
+        writeQueue.async { [weak self] in
+            do {
+                try take.append(left: left, right: right, sampleRate: sampleRate, hostSeconds: hostSeconds)
+            } catch {
+                self?.handleWriteFailure(error, take: take)
+            }
+        }
+    }
+
+    private static func copy(_ source: UnsafeMutablePointer<Float>, frames: Int, stride: Int) -> [Float] {
+        if stride == 1 {
+            return Array(UnsafeBufferPointer(start: source, count: frames))
+        }
+        return (0..<frames).map { source[$0 * stride] }
+    }
+}

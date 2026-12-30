@@ -11,9 +11,12 @@ SOURCES=(
   "Sources/LiveStemPlayer/Models.swift"
   "Sources/LiveStemPlayer/PerformanceDiagnostics.swift"
   "Sources/LiveStemPlayer/AudioChannel.swift"
+  "Sources/LiveStemPlayer/SessionWAVWriter.swift"
+  "Sources/LiveStemPlayer/SessionRecorder.swift"
   "Sources/LiveStemPlayer/LiveStemBackend.swift"
   "Sources/LiveStemPlayer/AUPluginCatalog.swift"
   "Sources/LiveStemPlayer/TransportClock.swift"
+  "Sources/LiveStemPlayer/SessionRecordView.swift"
   "Sources/LiveStemPlayer/ContentView.swift"
   "Sources/LiveStemPlayer/main.swift"
 )
