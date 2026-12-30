@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-/// Separa brani in 4 stem (bass, drums, other, vocals) lanciando
+/// Separa brani in 4 stem (drums, bass, other, vocals) lanciando
 /// separa4.py come processo esterno a bassa priorità, un brano alla
 /// volta. Ogni brano finito diventa un nuovo stem pack.
 ///
@@ -16,7 +16,8 @@ final class StemSeparator: ObservableObject {
         let name: String
     }
 
-    static let stemNames = ["bass", "drums", "other", "vocals"]
+    /// File prodotti da separa4.py. Il numero li mette sui canali 1-4.
+    static let stemNames = ["1 drums", "2 bass", "3 other", "4 vocals"]
     static let songExtensions = ["wav", "aif", "aiff", "mp3", "m4a", "flac"]
 
     @Published private(set) var currentJob: Job? = nil

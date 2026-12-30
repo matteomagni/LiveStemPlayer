@@ -997,8 +997,11 @@ class LiveStemBackend: ObservableObject {
         let persistedMaster = Self.loadPersistedMasterFX()
         let masterConfig: FXSlotConfiguration? = persistedMaster.map { $0.config } ?? Self.defaultMasterConfig
         let usesDefaultMaster = (persistedMaster == nil)
-        let aux1Config = Self.defaultAux1Config
-        let aux2Config = Self.defaultAux2Config
+        // AUX: default scelti in Settings, altrimenti quelli di fabbrica.
+        ensureDefaultPadFXLoaded()
+        let aux1Config = defaultAux1FX ?? Self.defaultAux1Config
+        let aux2Config = defaultAux2FX ?? Self.defaultAux2Config
+        let usesFactoryAux2 = (defaultAux2FX == nil)
 
         let engineSampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
         let group = DispatchGroup()
@@ -1108,9 +1111,15 @@ class LiveStemBackend: ObservableObject {
                 print("[STARTUP FX] AUX2 skip: \(err)")
             }
 
+            // Default scelto tra gli effetti built-in: nessun plugin da istanziare.
+            let aux1UsesBuiltIn = aux1CanApply && aux1Config.componentDescription == nil
+            let aux2UsesBuiltIn = aux2CanApply && aux2Config.componentDescription == nil
+
             guard resolvedMaster != nil ||
                     resolvedAux1 != nil ||
-                    resolvedAux2 != nil else {
+                    resolvedAux2 != nil ||
+                    aux1UsesBuiltIn ||
+                    aux2UsesBuiltIn else {
                 return
             }
 
@@ -1147,8 +1156,18 @@ class LiveStemBackend: ObservableObject {
                     self.aux1CustomOutputFormat = r1.3
                     self.aux1PluginName = r1.1
                     self.aux1PluginError = nil
-                    self.applyFullState(r1.4, to: r1.0)
+                    self.applyFullState(r1.4, to: r1.0, parameterValues: aux1Config.parameterValues)
                     print("[STARTUP FX] AUX1 default caricato: \(r1.1)")
+                } else if aux1UsesBuiltIn {
+                    self.applyResolvedSlotPlan(
+                        self.resolveSlotPlan(
+                            config: aux1Config,
+                            currentBuiltInType: self.aux1EffectType,
+                            currentCustomNode: nil,
+                            candidate: nil
+                        ),
+                        slot: .aux1
+                    )
                 }
 
                 if let r2 = resolvedAux2 {
@@ -1157,15 +1176,31 @@ class LiveStemBackend: ObservableObject {
                     self.aux2CustomOutputFormat = r2.3
                     self.aux2PluginName = r2.1
                     self.aux2PluginError = nil
-                    self.applyFullState(r2.4, to: r2.0)
-                    self.applyJ37CustomDefaults(to: r2.0)
+                    self.applyFullState(r2.4, to: r2.0, parameterValues: aux2Config.parameterValues)
+                    if usesFactoryAux2 {
+                        self.applyJ37CustomDefaults(to: r2.0)
+                    }
                     print("[STARTUP FX] AUX2 default caricato: \(r2.1)")
+                } else if aux2UsesBuiltIn {
+                    self.applyResolvedSlotPlan(
+                        self.resolveSlotPlan(
+                            config: aux2Config,
+                            currentBuiltInType: self.aux2EffectType,
+                            currentCustomNode: nil,
+                            candidate: nil
+                        ),
+                        slot: .aux2
+                    )
                 }
             }
 
-            if resolvedAux2 != nil {
+            if resolvedAux2 != nil || aux2UsesBuiltIn {
                 self.refreshAux2ParameterBindings()
-                self.applyDefaultDelayTempoToAux2()
+                if usesFactoryAux2 {
+                    self.applyDefaultDelayTempoToAux2()
+                } else {
+                    self.syncChannel8KnobsFromAux2Parameters()
+                }
             }
         }
     }
@@ -6923,6 +6958,9 @@ class LiveStemBackend: ObservableObject {
         case allStems
         /// "Default Pad FX Channel N" (0-based): ha la precedenza su `allStems`.
         case channel(Int)
+        /// "Default AUX 1/2": usati all'avvio e nei pack senza AUX salvati.
+        case aux1
+        case aux2
     }
 
     /// Pack da cui, solo la prima volta (file di default assente), viene
@@ -6933,15 +6971,25 @@ class LiveStemBackend: ObservableObject {
         var allStems: FXSlotConfiguration?
         /// Chiave = indice canale (0-based) come stringa.
         var channels: [String: FXSlotConfiguration]?
+        var aux1: FXSlotConfiguration? = nil
+        var aux2: FXSlotConfiguration? = nil
     }
 
     private var defaultPadFXAllStems: FXSlotConfiguration?
     private var defaultPadFXByChannel: [Int: FXSlotConfiguration] = [:]
+    /// nil = effetto di fabbrica (`defaultAux1Config` / `defaultAux2Config`).
+    private var defaultAux1FX: FXSlotConfiguration?
+    private var defaultAux2FX: FXSlotConfiguration?
     private var isDefaultPadFXLoaded = false
 
     /// Nomi mostrati in Settings (nil = nessun effetto).
     @Published private(set) var defaultPadFXName: String? = nil
     @Published private(set) var defaultPadFXCH2Name: String? = nil
+    /// Nomi dei default AUX scelti in Settings (nil = di fabbrica).
+    @Published private(set) var defaultAux1FXName: String? = nil
+    @Published private(set) var defaultAux2FXName: String? = nil
+    static let factoryAux1Name = defaultAux1Config.pluginName ?? "AUX 1"
+    static let factoryAux2Name = defaultAux2Config.pluginName ?? "AUX 2"
 
     private static var persistedDefaultInsertFXURL: URL? {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
@@ -6965,6 +7013,8 @@ class LiveStemBackend: ObservableObject {
     private func refreshDefaultPadFXNames() {
         defaultPadFXName = Self.displayName(for: defaultPadFXAllStems)
         defaultPadFXCH2Name = Self.displayName(for: defaultPadFXByChannel[1])
+        defaultAux1FXName = Self.displayName(for: defaultAux1FX)
+        defaultAux2FXName = Self.displayName(for: defaultAux2FX)
     }
 
     /// Default PAD FX per un canale: prima quello specifico del canale, poi quello generale (CH1-6).
@@ -6987,6 +7037,8 @@ class LiveStemBackend: ObservableObject {
                     if let idx = Int(key) { byChannel[idx] = config }
                 }
                 defaultPadFXByChannel = byChannel
+                defaultAux1FX = decoded.aux1
+                defaultAux2FX = decoded.aux2
             } else {
                 print("[DEFAULT PAD FX WARN] default_pad_fx.json non leggibile: nessun default.")
             }
@@ -7023,7 +7075,9 @@ class LiveStemBackend: ObservableObject {
         guard let url = Self.persistedDefaultInsertFXURL else { return }
         let payload = PersistedDefaultInsertFX(
             allStems: defaultPadFXAllStems,
-            channels: Dictionary(uniqueKeysWithValues: defaultPadFXByChannel.map { (String($0.key), $0.value) })
+            channels: Dictionary(uniqueKeysWithValues: defaultPadFXByChannel.map { (String($0.key), $0.value) }),
+            aux1: defaultAux1FX,
+            aux2: defaultAux2FX
         )
         do {
             try FileManager.default.createDirectory(
@@ -7046,12 +7100,29 @@ class LiveStemBackend: ObservableObject {
             defaultPadFXAllStems = config
         case .channel(let index):
             defaultPadFXByChannel[index] = config
+        case .aux1:
+            defaultAux1FX = config
+        case .aux2:
+            defaultAux2FX = config
         }
         persistDefaultPadFX()
     }
 
     /// Imposta come default un effetto built-in (parametri di fabbrica).
     func setDefaultPadFXBuiltIn(_ type: AuxEffectType, for target: DefaultPadFXTarget) {
+        if target == .aux1 || target == .aux2 {
+            // Gli AUX tengono i built-in nel loro nodo, senza plugin.
+            setDefaultPadFX(
+                FXSlotConfiguration(
+                    builtInEffectRawValue: type.rawValue,
+                    pluginName: nil,
+                    componentDescription: nil,
+                    fullStateData: nil
+                ),
+                for: target
+            )
+            return
+        }
         let node = makeAuxEffectNode(for: type, aux: 0, reverbPreset: .largeHall)
         let config = captureOptionalFXSlotConfiguration(
             node: node,
@@ -7069,6 +7140,12 @@ class LiveStemBackend: ObservableObject {
             componentSubType: desc.componentSubType,
             componentManufacturer: desc.componentManufacturer
         )
+        // Scegliere il plugin di fabbrica di un AUX equivale a ripristinarlo.
+        if (target == .aux1 && Self.defaultAux1Config.componentDescription == descData) ||
+            (target == .aux2 && Self.defaultAux2Config.componentDescription == descData) {
+            setDefaultPadFX(nil, for: target)
+            return
+        }
         let isDefaultPadPlugin = Self.defaultPadConfig.componentDescription == descData
         let config = FXSlotConfiguration(
             builtInEffectRawValue: AuxEffectType.reverb.rawValue,
@@ -7095,6 +7172,34 @@ class LiveStemBackend: ObservableObject {
         setDefaultPadFX(config, for: target)
         insertCleanupIsError = false
         insertCleanupStatusMessage = "Default impostato da CH\(channelIndex + 1): '\(Self.displayName(for: config) ?? "")'."
+    }
+
+    /// Copia come default l'effetto AUX caricato ora, così com'è regolato.
+    func setDefaultAuxFXFromCurrent(_ target: DefaultPadFXTarget) {
+        let config: FXSlotConfiguration
+        switch target {
+        case .aux1:
+            config = captureFXSlotConfiguration(
+                aux: 1,
+                builtInType: aux1EffectType,
+                builtInNode: aux1FXNode,
+                customNode: aux1CustomFXNode,
+                pluginName: aux1PluginName
+            )
+        case .aux2:
+            config = captureFXSlotConfiguration(
+                aux: 2,
+                builtInType: aux2EffectType,
+                builtInNode: aux2FXNode,
+                customNode: aux2CustomFXNode,
+                pluginName: aux2PluginName
+            )
+        case .allStems, .channel:
+            return
+        }
+        setDefaultPadFX(config, for: target)
+        insertCleanupIsError = false
+        insertCleanupStatusMessage = "Default \(target == .aux1 ? "AUX 1" : "AUX 2") impostato: '\(Self.displayName(for: config) ?? "")'."
     }
 
     func clearDefaultPadFX(for target: DefaultPadFXTarget) {
@@ -7400,8 +7505,12 @@ class LiveStemBackend: ObservableObject {
             lock.unlock()
         }
 
-        let targetAux1Config = pack.metadata.aux1FX ?? Self.defaultAux1Config
-        let targetAux2Config = pack.metadata.aux2FX ?? Self.defaultAux2Config
+        // AUX: quello salvato nel pack, poi il default di Settings, poi quello di fabbrica.
+        ensureDefaultPadFXLoaded()
+        let chosenAux1Config = pack.metadata.aux1FX ?? defaultAux1FX
+        let chosenAux2Config = pack.metadata.aux2FX ?? defaultAux2FX
+        let targetAux1Config = chosenAux1Config ?? Self.defaultAux1Config
+        let targetAux2Config = chosenAux2Config ?? Self.defaultAux2Config
 
         beginPluginLoadIfNeeded(
             config: targetAux1Config,
@@ -7676,11 +7785,11 @@ class LiveStemBackend: ObservableObject {
                         preInsertConfigs: targetPreInsertConfigs,
                         insertConfigs: targetInsertConfigs,
                         masterConfig: nil, // Master FX: impostazione di sessione
-                        aux1Config: pack.metadata.aux1FX,
-                        aux2Config: pack.metadata.aux2FX
+                        aux1Config: chosenAux1Config,
+                        aux2Config: chosenAux2Config
                     )
                 }
-                if pack.metadata.aux2FX == nil {
+                if chosenAux2Config == nil {
                     if let aux2Node = self.aux2CustomFXNode,
                        let defaultDesc = Self.defaultAux2Config.componentDescription,
                        self.descriptorMatches(aux2Node, defaultDesc) {

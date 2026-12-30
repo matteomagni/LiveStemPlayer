@@ -79,7 +79,8 @@ struct HeaderView: View {
                                 AUPluginPickerModal(
                                     slotTitle: self.defaultPadPickerTitle,
                                     catalog: AUPluginCatalog.shared,
-                                    allowNone: true,
+                                    // Un AUX ha sempre un effetto.
+                                    allowNone: target != .aux1 && target != .aux2,
                                     onSelect: { choice in
                                         switch choice {
                                         case .none:
@@ -122,7 +123,7 @@ struct HeaderView: View {
                             }
                         }
                     )
-                    .frame(width: 560, height: 630)
+                    .frame(width: 560, height: 690)
                 }
             }
 
@@ -139,6 +140,8 @@ struct HeaderView: View {
         switch defaultPadPickerTarget {
         case .allStems: return "DEFAULT PAD FX"
         case .channel(let i): return "DEFAULT PAD FX CHANNEL \(i + 1)"
+        case .aux1: return "DEFAULT AUX 1"
+        case .aux2: return "DEFAULT AUX 2"
         }
     }
 
@@ -357,106 +360,133 @@ struct SettingsModalView: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Cartella Stem Packs")
-                        .font(.system(size: 12, weight: .bold))
+            // Scorre: su schermi piccoli le impostazioni non ci stanno tutte.
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Cartella Stem Packs")
+                                .font(.system(size: 12, weight: .bold))
 
-                    Spacer()
+                            Spacer()
 
-                    Text(backend.isUsingCustomStemPacksDirectory ? "Personalizzata" : "Predefinita")
-                        .font(.system(size: 10, weight: .semibold))
+                            Text(backend.isUsingCustomStemPacksDirectory ? "Personalizzata" : "Predefinita")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(
+                                    backend.isUsingCustomStemPacksDirectory
+                                        ? Color.blue
+                                        : Color.secondary
+                                )
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    backend.isUsingCustomStemPacksDirectory
+                                        ? Color.blue.opacity(0.14)
+                                        : Color.secondary.opacity(0.12)
+                                )
+                                .cornerRadius(4)
+                        }
+
+                        Text(
+                            backend.stemPacksDirectoryPath.isEmpty
+                                ? "Nessuna cartella StemPacks configurata o trovata."
+                                : backend.stemPacksDirectoryPath
+                        )
+                        .font(.system(size: 11))
                         .foregroundColor(
-                            backend.isUsingCustomStemPacksDirectory
-                                ? Color.blue
-                                : Color.secondary
+                            backend.stemPacksDirectoryPath.isEmpty
+                                ? Color.secondary
+                                : Color.primary
                         )
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            backend.isUsingCustomStemPacksDirectory
-                                ? Color.blue.opacity(0.14)
-                                : Color.secondary.opacity(0.12)
-                        )
-                        .cornerRadius(4)
-                }
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(Color.secondary.opacity(0.08))
+                        .cornerRadius(6)
 
-                Text(
-                    backend.stemPacksDirectoryPath.isEmpty
-                        ? "Nessuna cartella StemPacks configurata o trovata."
-                        : backend.stemPacksDirectoryPath
-                )
-                .font(.system(size: 11))
-                .foregroundColor(
-                    backend.stemPacksDirectoryPath.isEmpty
-                        ? Color.secondary
-                        : Color.primary
-                )
-                .lineLimit(2)
+                        if let dirError = backend.stemPacksDirectoryError {
+                            Text(dirError)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(Color.red)
+                                .lineLimit(2)
+                        } else {
+                            Text("\(backend.availablePacks.count) stem pack trovati")
+                                .font(.system(size: 10))
+                                .foregroundColor(Color.secondary)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("Scegli cartella...") {
+                                self.pickStemPacksFolder()
+                            }
+
+                            Button("Ripristina predefinita") {
+                                self.backend.resetStemPacksDirectoryToDefault()
+                            }
+                            .disabled(!backend.isUsingCustomStemPacksDirectory)
+                        }
+                    }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Default Pad FX")
+                            .font(.system(size: 12, weight: .bold))
+
+                        Text("Effetto messo sul PAD FX quando uno stempack viene caricato per la prima volta. Se poi lo togli, il brano resta senza.")
+                            .font(.system(size: 10))
+                            .foregroundColor(Color.secondary)
+                            .lineLimit(2)
+
+                        defaultPadRow(
+                            title: "Default Pad FX (CH1-6)",
+                            currentName: backend.defaultPadFXName,
+                            target: .allStems
+                        )
+
+                        defaultPadRow(
+                            title: "Default Pad FX Channel 2",
+                            currentName: backend.defaultPadFXCH2Name,
+                            target: .channel(1)
+                        )
+
+                        Text("Default AUX")
+                            .font(.system(size: 12, weight: .bold))
+                            .padding(.top, 4)
+
+                        Text("Effetti caricati all'avvio e negli stempack che non hanno ancora AUX salvati.")
+                            .font(.system(size: 10))
+                            .foregroundColor(Color.secondary)
+                            .lineLimit(2)
+
+                        defaultAuxRow(
+                            title: "Default AUX 1",
+                            chosenName: backend.defaultAux1FXName,
+                            factoryName: LiveStemBackend.factoryAux1Name,
+                            target: .aux1
+                        )
+
+                        defaultAuxRow(
+                            title: "Default AUX 2",
+                            chosenName: backend.defaultAux2FXName,
+                            factoryName: LiveStemBackend.factoryAux2Name,
+                            target: .aux2
+                        )
+
+                        if let cleanupMessage = backend.insertCleanupStatusMessage {
+                            Text(cleanupMessage)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(backend.insertCleanupIsError ? Color.red : Color.green)
+                                .lineLimit(2)
+                        }
+                    }
+
+                    Divider()
+
+                    SessionRecordingSettingsView(recorder: backend.sessionRecorder)
+                }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(Color.secondary.opacity(0.08))
-                .cornerRadius(6)
-
-                if let dirError = backend.stemPacksDirectoryError {
-                    Text(dirError)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(Color.red)
-                        .lineLimit(2)
-                } else {
-                    Text("\(backend.availablePacks.count) stem pack trovati")
-                        .font(.system(size: 10))
-                        .foregroundColor(Color.secondary)
-                }
-
-                HStack(spacing: 8) {
-                    Button("Scegli cartella...") {
-                        self.pickStemPacksFolder()
-                    }
-
-                    Button("Ripristina predefinita") {
-                        self.backend.resetStemPacksDirectoryToDefault()
-                    }
-                    .disabled(!backend.isUsingCustomStemPacksDirectory)
-                }
             }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Default Pad FX")
-                    .font(.system(size: 12, weight: .bold))
-
-                Text("Effetto messo sul PAD FX quando uno stempack viene caricato per la prima volta. Se poi lo togli, il brano resta senza.")
-                    .font(.system(size: 10))
-                    .foregroundColor(Color.secondary)
-                    .lineLimit(2)
-
-                defaultPadRow(
-                    title: "Default Pad FX (CH1-6)",
-                    currentName: backend.defaultPadFXName,
-                    target: .allStems
-                )
-
-                defaultPadRow(
-                    title: "Default Pad FX Channel 2",
-                    currentName: backend.defaultPadFXCH2Name,
-                    target: .channel(1)
-                )
-
-                if let cleanupMessage = backend.insertCleanupStatusMessage {
-                    Text(cleanupMessage)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(backend.insertCleanupIsError ? Color.red : Color.green)
-                        .lineLimit(2)
-                }
-            }
-
-            Divider()
-
-            SessionRecordingSettingsView(recorder: backend.sessionRecorder)
-
-            Spacer()
 
             Divider()
 
@@ -2951,6 +2981,41 @@ struct IsolatedHost<ID: Hashable>: NSViewRepresentable {
 }
 
 extension SettingsModalView {
+    /// Riga di Settings per il default di un AUX: nome attuale + scelta
+    /// plugin, copia dall'AUX caricato ora, o effetto di fabbrica.
+    func defaultAuxRow(
+        title: String,
+        chosenName: String?,
+        factoryName: String,
+        target: LiveStemBackend.DefaultPadFXTarget
+    ) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(chosenName ?? "\(factoryName) (di fabbrica)")
+                    .font(.system(size: 10))
+                    .foregroundColor(chosenName == nil ? Color.secondary : Color.primary)
+                    .lineLimit(1)
+            }
+            .frame(width: 170, alignment: .leading)
+
+            Button("Scegli...") {
+                self.presentationMode.wrappedValue.dismiss()
+                self.onPickDefaultPadFX(target)
+            }
+
+            Button(target == .aux1 ? "Copia da AUX 1" : "Copia da AUX 2") {
+                self.backend.setDefaultAuxFXFromCurrent(target)
+            }
+
+            Button("Ripristina") {
+                self.backend.clearDefaultPadFX(for: target)
+            }
+            .disabled(chosenName == nil)
+        }
+    }
+
     /// Riga di Settings per un Default Pad FX: nome attuale + scelta plugin,
     /// copia dal PAD FX caricato ora sul canale, o nessun effetto.
     func defaultPadRow(
@@ -2962,6 +3027,7 @@ extension SettingsModalView {
         switch target {
         case .allStems: sourceChannel = 0
         case .channel(let i): sourceChannel = i
+        case .aux1, .aux2: sourceChannel = 0 // gli AUX usano defaultAuxRow
         }
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {

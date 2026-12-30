@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separa un brano in 4 stem (bass, drums, other, vocals) con BS-RoFormer SW.
+"""Separa un brano in 4 stem (drums, bass, other, vocals) con BS-RoFormer SW.
 
 Uso:
   venv/bin/python separa4.py brano.wav cartella_uscita [--overlap 0.15] [--models models]
@@ -20,8 +20,9 @@ from bs_roformer.bs_roformer import BSRoformer
 SR = 44100
 CHUNK = 588800                      # 13,35 s: la lunghezza prevista dal modello
 SLUG = "roformer-model-bs-roformer-sw-by-jarredou"
-OUT = {"bass": ["bass"], "drums": ["drums"],
-       "other": ["other", "guitar", "piano"], "vocals": ["vocals"]}
+# Il numero decide il canale: l'app assegna i file in ordine alfabetico.
+OUT = {"1 drums": ["drums"], "2 bass": ["bass"],
+       "3 other": ["other", "guitar", "piano"], "4 vocals": ["vocals"]}
 
 
 def in_groups(module, size):
