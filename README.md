@@ -2,6 +2,15 @@
 
 A description of this package.
 
+## Scalette
+
+Ogni liveset può avere la sua scaletta. Il menu col nome della scaletta permette di sceglierne
+un'altra, crearla, duplicarla, rinominarla o eliminarla; "+ Brano" aggiunge gli stempack.
+I brani si riordinano trascinandoli e la ✕ li toglie dalla scaletta senza cancellare i file.
+
+Le scalette stanno in `scalette.json`, dentro la cartella StemPacks. Uno stempack nuovo
+nella cartella entra da solo in fondo alla scaletta attiva.
+
 ## Separazione in stem
 
 "Separa in stem..." (menu "+ Brano" della Scaletta) chiede un brano e un titolo, e crea uno

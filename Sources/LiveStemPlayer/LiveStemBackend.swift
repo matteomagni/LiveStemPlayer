@@ -595,7 +595,17 @@ class LiveStemBackend: ObservableObject {
 
     // Playlist Stem Pack
     private static let customStemPacksDirectoryDefaultsKey = "LiveStemPlayer.customStemPacksDirectoryPath"
-    @Published var availablePacks: [StemPackItem] = []
+    /// Tutti gli stempack della cartella, anche quelli fuori dalla scaletta attiva.
+    @Published var availablePacks: [StemPackItem] = [] {
+        didSet { refreshSetlistPacks() }
+    }
+    /// Scalette della cartella StemPacks; nil se la cartella non e' disponibile.
+    @Published private(set) var setlistLibrary: SetlistLibrary? = nil {
+        didSet { refreshSetlistPacks() }
+    }
+    /// Brani della scaletta attiva, in ordine.
+    @Published private(set) var setlistPacks: [StemPackItem] = []
+    /// Posizione selezionata in `setlistPacks`.
     @Published var highlightedPackIndex: Int = 0
     @Published var loadedPackName: String = "Nessun pack"
     @Published var loadedPackURL: URL? = nil
@@ -750,7 +760,7 @@ class LiveStemBackend: ObservableObject {
     private(set) lazy var stemSeparator: StemSeparator = {
         let separator = StemSeparator()
         separator.packsRootProvider = { [weak self] in self?.resolveStemPacksDirectory() }
-        separator.onPackReady = { [weak self] _ in self?.scanStemPacksWhenIdle() }
+        separator.onPackReady = { [weak self] url in self?.scanStemPacksWhenIdle(adding: url) }
         separator.setPaused(self.operatingMode == .liveSet)
         return separator
     }()
@@ -3910,8 +3920,9 @@ class LiveStemBackend: ObservableObject {
                 }
 
                 self.scanStemPacks()
-                if let idx = self.availablePacks.firstIndex(where: {
-                    $0.folderURL.standardizedFileURL.path == finalDestURL.path
+                self.addPackToSetlist(named: finalDestURL.lastPathComponent)
+                if let idx = self.setlistPacks.firstIndex(where: {
+                    $0.folderName == finalDestURL.lastPathComponent
                 }) {
                     self.highlightedPackIndex = idx
                 }
@@ -3928,14 +3939,16 @@ class LiveStemBackend: ObservableObject {
     }
 
     /// Riscansiona appena il pack in caricamento o in freeze ha finito.
-    private func scanStemPacksWhenIdle() {
+    /// `newPack` e' uno stempack appena creato: va nella scaletta attiva.
+    private func scanStemPacksWhenIdle(adding newPack: URL) {
         guard !isLoadingPack && !isFreezingPack else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.scanStemPacksWhenIdle()
+                self?.scanStemPacksWhenIdle(adding: newPack)
             }
             return
         }
         scanStemPacks()
+        addPackToSetlist(named: newPack.lastPathComponent)
     }
 
     func scanStemPacks() {
@@ -3947,6 +3960,7 @@ class LiveStemBackend: ObservableObject {
         guard let rootURL = dirInfo.url else {
             print("[STEMPACKS] \(dirInfo.error ?? "Cartella 'StemPacks' non trovata.")")
             availablePacks = []
+            setlistLibrary = nil
             highlightedPackIndex = 0
             return
         }
@@ -3960,12 +3974,13 @@ class LiveStemBackend: ObservableObject {
         ) else {
             stemPacksDirectoryError = "Impossibile leggere il contenuto di \(rootURL.path)"
             availablePacks = []
+            setlistLibrary = nil
             highlightedPackIndex = 0
             return
         }
 
-        let previousHighlightedURL: URL? = (highlightedPackIndex >= 0 && highlightedPackIndex < availablePacks.count)
-            ? availablePacks[highlightedPackIndex].folderURL
+        let previousHighlightedURL: URL? = (setlistPacks.indices.contains(highlightedPackIndex))
+            ? setlistPacks[highlightedPackIndex].folderURL
             : loadedPackURL
 
         let alphabeticalFolders = entries
@@ -3980,36 +3995,7 @@ class LiveStemBackend: ObservableObject {
                 ) == .orderedAscending
             }
 
-        let orderURL = rootURL.appendingPathComponent("scaletta_order.json")
-        let savedOrder: [String] = {
-            guard let data = try? Data(contentsOf: orderURL),
-                  let decoded = try? JSONDecoder().decode([String].self, from: data) else {
-                return []
-            }
-            return decoded
-        }()
-
-        let orderedFolders: [URL]
-        if savedOrder.isEmpty {
-            orderedFolders = alphabeticalFolders
-        } else {
-            var rankByName: [String: Int] = [:]
-            for (idx, name) in savedOrder.enumerated() where rankByName[name] == nil {
-                rankByName[name] = idx
-            }
-            orderedFolders = alphabeticalFolders.sorted { lhs, rhs in
-                let lRank = rankByName[lhs.lastPathComponent] ?? Int.max
-                let rRank = rankByName[rhs.lastPathComponent] ?? Int.max
-                if lRank != rRank {
-                    return lRank < rRank
-                }
-                return lhs.lastPathComponent.localizedStandardCompare(
-                    rhs.lastPathComponent
-                ) == .orderedAscending
-            }
-        }
-
-        availablePacks = orderedFolders.map { folder in
+        availablePacks = alphabeticalFolders.map { folder in
             let metaURL = folder.appendingPathComponent("metadata.json")
             let hasFrozen = Self.packHasFrozenAudio(folderURL: folder)
 
@@ -4038,8 +4024,10 @@ class LiveStemBackend: ObservableObject {
             )
         }
 
+        syncSetlistLibrary(rootURL: rootURL)
+
         if let prevURL = previousHighlightedURL,
-           let matchedIndex = availablePacks.firstIndex(where: { $0.folderURL == prevURL }) {
+           let matchedIndex = setlistPacks.firstIndex(where: { $0.folderURL == prevURL }) {
             highlightedPackIndex = matchedIndex
         } else {
             highlightedPackIndex = 0
@@ -4179,41 +4167,142 @@ class LiveStemBackend: ObservableObject {
         packSaveMessage = insertCleanupStatusMessage
     }
 
-    private func persistSetlistOrder() {
-        guard let rootURL = resolveStemPacksDirectory() else { return }
-        let orderURL = rootURL.appendingPathComponent("scaletta_order.json")
-        let folderNames = availablePacks.map { $0.folderURL.lastPathComponent }
+    // MARK: - Scalette
 
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted]
-            let data = try encoder.encode(folderNames)
-            try data.write(to: orderURL, options: .atomic)
-        } catch {
-            print("[STEMPACKS ORDER WARN] Impossibile salvare scaletta_order.json: \(error.localizedDescription)")
+    private static let setlistsFileName = "scalette.json"
+
+    private func refreshSetlistPacks() {
+        guard let names = setlistLibrary?.active.packs else {
+            setlistPacks = []
+            return
+        }
+        let packsByName = Dictionary(
+            availablePacks.map { ($0.folderName, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        setlistPacks = names.compactMap { packsByName[$0] }
+    }
+
+    /// Legge le scalette dal disco e le allinea alle cartelle trovate.
+    /// La prima volta la playlist di sempre diventa la prima scaletta.
+    private func syncSetlistLibrary(rootURL: URL) {
+        let fileURL = rootURL.appendingPathComponent(Self.setlistsFileName)
+        let folderNames = availablePacks.map { $0.folderName }
+        let saved = SetlistLibrary.load(from: fileURL)
+        var library: SetlistLibrary
+
+        if let saved = saved {
+            library = saved
+        } else {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                // File illeggibile: si mette da parte, non si sovrascrive.
+                let stamp = Int(Date().timeIntervalSince1970)
+                let backupURL = rootURL.appendingPathComponent("scalette-illeggibile-\(stamp).json")
+                try? FileManager.default.moveItem(at: fileURL, to: backupURL)
+                print("[SCALETTE WARN] scalette.json illeggibile, spostato in \(backupURL.path)")
+            }
+            library = SetlistLibrary(
+                packs: Self.legacySetlistOrder(rootURL: rootURL, folderNames: folderNames)
+            )
+        }
+
+        library.sync(foldersOnDisk: folderNames)
+        setlistLibrary = library
+        if library != saved {
+            persistSetlists()
         }
     }
 
+    /// Ordine della vecchia playlist unica (`scaletta_order.json`), poi i
+    /// pack mai ordinati in ordine alfabetico.
+    private static func legacySetlistOrder(rootURL: URL, folderNames: [String]) -> [String] {
+        let orderURL = rootURL.appendingPathComponent("scaletta_order.json")
+        let savedOrder = (try? Data(contentsOf: orderURL))
+            .flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
+        var result: [String] = []
+        for name in savedOrder + folderNames
+        where folderNames.contains(name) && !result.contains(name) {
+            result.append(name)
+        }
+        return result
+    }
+
+    private func persistSetlists() {
+        guard let library = setlistLibrary, let rootURL = resolveStemPacksDirectory() else { return }
+        do {
+            try library.save(to: rootURL.appendingPathComponent(Self.setlistsFileName))
+        } catch {
+            packSaveIsError = true
+            packSaveMessage = "Scalette non salvate: \(error.localizedDescription)"
+            print("[SCALETTE WARN] Impossibile salvare scalette.json: \(error.localizedDescription)")
+        }
+    }
+
+    /// Modifica le scalette, le salva e tiene selezionato lo stesso brano.
+    /// Il brano caricato continua a suonare anche se non e' piu' in scaletta.
+    private func updateSetlists(_ change: (inout SetlistLibrary) -> Void) {
+        guard var library = setlistLibrary else { return }
+        let previousID = library.active.id
+        let highlightedURL = setlistPacks.indices.contains(highlightedPackIndex)
+            ? setlistPacks[highlightedPackIndex].folderURL
+            : nil
+
+        change(&library)
+        guard library != setlistLibrary else { return }
+        setlistLibrary = library
+
+        // Cambiata scaletta: si riparte dal brano caricato, se c'e', o dal primo.
+        let targetURL = library.active.id == previousID ? highlightedURL : loadedPackURL
+        if let index = setlistPacks.firstIndex(where: { $0.folderURL == targetURL }) {
+            highlightedPackIndex = index
+        } else if library.active.id == previousID {
+            highlightedPackIndex = max(0, min(highlightedPackIndex, setlistPacks.count - 1))
+        } else {
+            highlightedPackIndex = 0
+        }
+
+        persistSetlists()
+        updateTransportLEDs()
+    }
+
+    func selectSetlist(id: String) {
+        updateSetlists { $0.select(id: id) }
+    }
+
+    func createSetlist(named name: String) {
+        updateSetlists { $0.create(name: name) }
+    }
+
+    func duplicateActiveSetlist(named name: String) {
+        updateSetlists { $0.create(name: name, packs: $0.active.packs) }
+    }
+
+    func renameActiveSetlist(to name: String) {
+        updateSetlists { $0.renameActive(to: name) }
+    }
+
+    func deleteActiveSetlist() {
+        updateSetlists { $0.deleteActive() }
+    }
+
+    func addPackToSetlist(named folderName: String) {
+        updateSetlists { $0.add(folderName) }
+    }
+
+    /// Toglie il brano solo dalla scaletta attiva: i file restano sul disco.
+    func removePackFromSetlist(named folderName: String) {
+        updateSetlists { $0.remove(folderName) }
+    }
+
     func movePack(from sourceIndex: Int, to destinationIndex: Int) {
-        guard sourceIndex >= 0 && sourceIndex < availablePacks.count,
-              destinationIndex >= 0 && destinationIndex < availablePacks.count,
+        guard setlistPacks.indices.contains(sourceIndex),
+              setlistPacks.indices.contains(destinationIndex),
               sourceIndex != destinationIndex else {
             return
         }
-
-        let highlightedURL: URL? = (highlightedPackIndex >= 0 && highlightedPackIndex < availablePacks.count)
-            ? availablePacks[highlightedPackIndex].folderURL
-            : nil
-
-        let moved = availablePacks.remove(at: sourceIndex)
-        availablePacks.insert(moved, at: destinationIndex)
-
-        if let targetURL = highlightedURL,
-           let newIdx = availablePacks.firstIndex(where: { $0.folderURL == targetURL }) {
-            highlightedPackIndex = newIdx
-        }
-
-        persistSetlistOrder()
+        var names = setlistPacks.map { $0.folderName }
+        names.insert(names.remove(at: sourceIndex), at: destinationIndex)
+        updateSetlists { $0.reorder(visible: names) }
     }
 
     // MARK: - Prepare / Live-Set Mode & Offline Pre-Insert Freeze
@@ -4722,8 +4811,8 @@ class LiveStemBackend: ObservableObject {
 
     private func reloadActivePackForOperatingMode() {
         guard let folderURL = loadedPackURL else { return }
-        if let idx = availablePacks.firstIndex(where: { $0.folderURL == folderURL }) {
-            loadStemPack(at: idx, autoPlay: false)
+        if let pack = availablePacks.first(where: { $0.folderURL == folderURL }) {
+            loadStemPack(pack)
         }
     }
 
@@ -7321,12 +7410,15 @@ class LiveStemBackend: ObservableObject {
         at packIndex: Int,
         autoPlay: Bool = false
     ) {
-        guard packIndex >= 0 &&
-              packIndex < availablePacks.count else {
-            return
-        }
+        guard setlistPacks.indices.contains(packIndex) else { return }
+        loadStemPack(setlistPacks[packIndex], autoPlay: autoPlay)
+    }
 
-        let pack = availablePacks[packIndex]
+    /// Carica un pack anche se non e' nella scaletta attiva.
+    private func loadStemPack(
+        _ pack: StemPackItem,
+        autoPlay: Bool = false
+    ) {
         PerfLogger.shared.pushContext("loadStemPack: \(pack.metadata.packName)")
         defer { PerfLogger.shared.popContext() }
 
@@ -7397,7 +7489,9 @@ class LiveStemBackend: ObservableObject {
         let loadID = UUID()
         setCurrentPackLoadGeneration(loadID)
 
-        highlightedPackIndex = packIndex
+        if let index = setlistPacks.firstIndex(where: { $0.folderURL == pack.folderURL }) {
+            highlightedPackIndex = index
+        }
         loadedPackName = pack.metadata.packName
         loadedPackURL = pack.folderURL
         isPlaying = false
@@ -8386,7 +8480,7 @@ class LiveStemBackend: ObservableObject {
     }
 
     func selectPreviousPack() {
-        guard !availablePacks.isEmpty else { return }
+        guard !setlistPacks.isEmpty else { return }
 
         highlightedPackIndex = max(
             0,
@@ -8395,10 +8489,10 @@ class LiveStemBackend: ObservableObject {
     }
 
     func selectNextPack() {
-        guard !availablePacks.isEmpty else { return }
+        guard !setlistPacks.isEmpty else { return }
 
         highlightedPackIndex = min(
-            availablePacks.count - 1,
+            setlistPacks.count - 1,
             highlightedPackIndex + 1
         )
     }
@@ -9860,8 +9954,8 @@ class LiveStemBackend: ObservableObject {
         updateRecordLED(isRecording: sessionRecorder.isRecording)
         sendLED(index: 40, value: loadedPackURL != nil ? 15 : 13)
         sendLED(index: 42, value: 63)
-        sendLED(index: 44, value: availablePacks.isEmpty ? 12 : 13)
-        sendLED(index: 45, value: availablePacks.isEmpty ? 12 : 13)
+        sendLED(index: 44, value: setlistPacks.isEmpty ? 12 : 13)
+        sendLED(index: 45, value: setlistPacks.isEmpty ? 12 : 13)
         sendLED(index: 46, value: isPlaying ? 13 : 12)
         sendLED(index: 47, value: isPlaying ? 15 : 13)
     }

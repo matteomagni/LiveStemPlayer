@@ -752,6 +752,7 @@ private struct PlaylistStemPackRow: View {
     let showTopDropLine: Bool
     let showBottomDropLine: Bool
     let onSelect: () -> Void
+    let onRemove: () -> Void
     let onDragChanged: (CGFloat) -> Void
     let onDragEnded: (CGFloat) -> Void
 
@@ -777,6 +778,8 @@ private struct PlaylistStemPackRow: View {
 
     var body: some View {
         rowContent
+            // Sopra rowContent, fuori dai suoi gesti di tocco e trascinamento.
+            .overlay(removeButton, alignment: .topTrailing)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
@@ -793,6 +796,18 @@ private struct PlaylistStemPackRow: View {
             .zIndex(rowZIndex)
     }
 
+    private var removeButton: some View {
+        Button(action: onRemove) {
+            Text("✕")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundColor(Theme.dim)
+                .frame(width: 16, height: 16)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+        .accessibility(label: Text("Togli \(packName) dalla scaletta"))
+    }
+
     private var rowContent: some View {
         HStack(alignment: .top, spacing: 7) {
             Text("\(index + 1)")
@@ -805,6 +820,7 @@ private struct PlaylistStemPackRow: View {
                     .font(.system(size: 12, weight: isLoaded ? .bold : .medium))
                     .foregroundColor(Theme.text)
                     .lineLimit(1)
+                    .padding(.trailing, 18)
 
                 Text("\(bpmText), \(stateText)")
                     .font(.system(size: 10.5))
@@ -874,6 +890,7 @@ struct LeftTrackLoaderView: View {
     @State private var draggingPackID: UUID? = nil
     @State private var dragTranslationY: CGFloat = 0.0
     @State private var dropTargetIndex: Int? = nil
+    @State private var isPackPickerPresented = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -883,6 +900,9 @@ struct LeftTrackLoaderView: View {
             actionsSection
         }
         .padding(8)
+        .sheet(isPresented: $isPackPickerPresented) {
+            SetlistPackPickerView(backend: self.backend)
+        }
     }
 
     private var isBusy: Bool {
@@ -891,12 +911,14 @@ struct LeftTrackLoaderView: View {
 
     private var header: some View {
         HStack(spacing: 4) {
-            Text("Scaletta")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(Theme.text)
-            Spacer(minLength: 0)
+            SetlistMenu(backend: backend)
             // Menu di SwiftUI esiste solo da macOS 11: qui MenuButton.
             MenuButton(label: Text("+ Brano").font(.system(size: 11, weight: .semibold))) {
+                Button(action: { self.afterMenuCloses { self.isPackPickerPresented = true } }) {
+                    Text("Scegli dagli stempack...")
+                }
+                .disabled(backend.availablePacks.isEmpty)
+
                 Button(action: { self.afterMenuCloses(self.importStemPackFolder) }) {
                     Text("Importa stempack...")
                 }
@@ -918,7 +940,6 @@ struct LeftTrackLoaderView: View {
             .background(Theme.control)
             .cornerRadius(6)
         }
-        .padding(.leading, 6)
     }
 
     /// I pannelli modali si aprono al giro successivo, a menu gia' chiuso.
@@ -964,7 +985,7 @@ struct LeftTrackLoaderView: View {
                         horizontalPadding: 4,
                         fontSize: 11,
                         expands: true,
-                        isDisabled: backend.isLoadingPack || backend.availablePacks.isEmpty
+                        isDisabled: backend.isLoadingPack || backend.setlistPacks.isEmpty
                     ) {
                         self.backend.loadHighlightedPack(autoPlay: false)
                     }
@@ -986,8 +1007,10 @@ struct LeftTrackLoaderView: View {
 
     @ViewBuilder
     private var playlistListSection: some View {
-        if backend.availablePacks.isEmpty {
-            Text("Nessun pack in StemPacks/")
+        if backend.setlistPacks.isEmpty {
+            Text(backend.availablePacks.isEmpty
+                ? "Nessun pack in StemPacks/"
+                : "Scaletta vuota: aggiungi i brani da \"+ Brano\".")
                 .font(.system(size: 11))
                 .foregroundColor(Theme.dim)
                 .padding(.vertical, 6)
@@ -997,7 +1020,7 @@ struct LeftTrackLoaderView: View {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(
-                        Array(backend.availablePacks.enumerated()),
+                        Array(backend.setlistPacks.enumerated()),
                         id: \.element.id
                     ) { idx, pack in
                         playlistRow(index: idx, pack: pack)
@@ -1041,7 +1064,7 @@ struct LeftTrackLoaderView: View {
         }
         let draggedMidY = startFrame.midY + translationY
         var targetIndex = 0
-        for (idx, item) in backend.availablePacks.enumerated() {
+        for (idx, item) in backend.setlistPacks.enumerated() {
             guard idx != sourceIndex, let frame = rowFrames[item.id] else {
                 continue
             }
@@ -1049,7 +1072,7 @@ struct LeftTrackLoaderView: View {
                 targetIndex += 1
             }
         }
-        return min(max(0, targetIndex), max(0, backend.availablePacks.count - 1))
+        return min(max(0, targetIndex), max(0, backend.setlistPacks.count - 1))
     }
 
     private func playlistRow(
@@ -1062,7 +1085,7 @@ struct LeftTrackLoaderView: View {
         let displayedBPM: Double = isLoaded ? backend.activePackBPM : pack.metadata.bpm
         let isDragging: Bool = (draggingPackID == pack.id)
         let draggingSourceIndex: Int? = draggingPackID.flatMap { dragID in
-            backend.availablePacks.firstIndex { $0.id == dragID }
+            backend.setlistPacks.firstIndex { $0.id == dragID }
         }
         let showTopDropLine: Bool = (
             dropTargetIndex == index &&
@@ -1095,6 +1118,9 @@ struct LeftTrackLoaderView: View {
             onSelect: {
                 backend.highlightedPackIndex = index
                 backend.loadStemPack(at: index, autoPlay: false)
+            },
+            onRemove: {
+                backend.removePackFromSetlist(named: pack.folderName)
             },
             onDragChanged: { translationY in
                 draggingPackID = pack.id
