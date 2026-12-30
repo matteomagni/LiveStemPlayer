@@ -732,6 +732,9 @@ class LiveStemBackend: ObservableObject {
         didSet { applyAux2Parameters() }
     }
 
+    /// Registrazione dell'uscita master (tasto REC / Record Arm).
+    let sessionRecorder = SessionRecorder()
+
     private var meterTimer: Timer?
     private var uiTimerTickCounter: Int = 0
     private let masterLeftMeterAccumulator = MeterPeakAccumulator()
@@ -921,6 +924,7 @@ class LiveStemBackend: ObservableObject {
         meterTimer = nil
 
         removeMasterMeterTap()
+        sessionRecorder.stopAndWait()
         for channel in channels {
             channel.removeMeterTap()
         }
@@ -1176,6 +1180,7 @@ class LiveStemBackend: ObservableObject {
         let leftAcc = masterLeftMeterAccumulator
         let rightAcc = masterRightMeterAccumulator
         let glitchTracker = masterTapGlitchTracker
+        let recorder = sessionRecorder
         glitchTracker.resetTiming()
 
         tapNode.installTap(
@@ -1188,6 +1193,8 @@ class LiveStemBackend: ObservableObject {
                   let channelData = buffer.floatChannelData else {
                 return
             }
+
+            recorder.process(buffer, at: when)
 
             let channelCount = Int(buffer.format.channelCount)
             var overallPeak: Float = 0.0
@@ -1231,6 +1238,15 @@ class LiveStemBackend: ObservableObject {
         masterLeftMeterAccumulator.resetPending()
         masterRightMeterAccumulator.resetPending()
         masterTapGlitchTracker.resetTiming()
+    }
+
+    func toggleSessionRecording() {
+        if sessionRecorder.isRecording {
+            sessionRecorder.stop()
+        } else {
+            startEngine()
+            sessionRecorder.start()
+        }
     }
 
     private func setupMeterTimer() {
@@ -8732,11 +8748,24 @@ class LiveStemBackend: ObservableObject {
             tapBPMTempo(atHostTime: arrivalTicks)
             return
         }
+
+        // Pulsante Record Arm (N108) -> REC / STOP REC.
+        if number == 108 {
+            toggleSessionRecording()
+            return
+        }
     }
 
     // MARK: - Osservazione stati canali
 
     private func observeChannelStates() {
+        sessionRecorder.$isRecording
+            .dropFirst()
+            .sink { [weak self] isRecording in
+                self?.updateRecordLED(isRecording: isRecording)
+            }
+            .store(in: &channelStateSubscriptions)
+
         for channel in channels {
             channel.$isMuted
                 .dropFirst()
@@ -9507,7 +9536,13 @@ class LiveStemBackend: ObservableObject {
         )
     }
 
+    /// LED del tasto Record Arm: acceso mentre si registra.
+    private func updateRecordLED(isRecording: Bool) {
+        sendLED(index: 43, value: isRecording ? 63 : 12)
+    }
+
     private func updateTransportLEDs() {
+        updateRecordLED(isRecording: sessionRecorder.isRecording)
         sendLED(index: 40, value: loadedPackURL != nil ? 15 : 13)
         sendLED(index: 42, value: 63)
         sendLED(index: 44, value: availablePacks.isEmpty ? 12 : 13)

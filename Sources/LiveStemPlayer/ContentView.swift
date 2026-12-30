@@ -122,7 +122,7 @@ struct HeaderView: View {
                             }
                         }
                     )
-                    .frame(width: 560, height: 440)
+                    .frame(width: 560, height: 630)
                 }
             }
 
@@ -451,6 +451,10 @@ struct SettingsModalView: View {
                         .lineLimit(2)
                 }
             }
+
+            Divider()
+
+            SessionRecordingSettingsView(recorder: backend.sessionRecorder)
 
             Spacer()
 
@@ -2716,6 +2720,10 @@ struct LeftTrackLoaderView: View {
                 }
             }
 
+            SessionRecordView(recorder: backend.sessionRecorder) {
+                self.backend.toggleSessionRecording()
+            }
+
             Button(action: {
                 backend.loadHighlightedPack(autoPlay: false)
             }) {
@@ -2735,7 +2743,7 @@ struct LeftTrackLoaderView: View {
             .buttonStyle(PlainButtonStyle())
             .disabled(backend.isLoadingPack || backend.availablePacks.isEmpty)
 
-            Text("Solo (N107) · TAP BPM")
+            Text("Solo: TAP BPM · Rec Arm: REC")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundColor(.orange)
                 .frame(maxWidth: .infinity)

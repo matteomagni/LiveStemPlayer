@@ -11,9 +11,12 @@ SOURCES=(
   "Sources/LiveStemPlayer/Models.swift"
   "Sources/LiveStemPlayer/PerformanceDiagnostics.swift"
   "Sources/LiveStemPlayer/AudioChannel.swift"
+  "Sources/LiveStemPlayer/SessionFileWriters.swift"
+  "Sources/LiveStemPlayer/SessionRecorder.swift"
   "Sources/LiveStemPlayer/LiveStemBackend.swift"
   "Sources/LiveStemPlayer/AUPluginCatalog.swift"
   "Sources/LiveStemPlayer/TransportClock.swift"
+  "Sources/LiveStemPlayer/SessionRecordView.swift"
   "Sources/LiveStemPlayer/ContentView.swift"
   "Sources/LiveStemPlayer/main.swift"
 )
@@ -41,9 +44,29 @@ cat > "$INFO_PLIST_PATH" <<'EOF'
 </plist>
 EOF
 
+# Encoder MP3 (LAME) e FLAC in C: ricompilati solo se cambiano i sorgenti.
+CODEC_DIR="$OUT_DIR/codecs"
+CODEC_STAMP="$CODEC_DIR/.done"
+if [[ ! -f "$CODEC_STAMP" || -n "$(find Sources/CLame Sources/CFLAC -type f -newer "$CODEC_STAMP" | head -1)" ]]; then
+  echo "Compilazione degli encoder MP3 e FLAC..."
+  rm -rf "$CODEC_DIR"
+  mkdir -p "$CODEC_DIR"
+  for lib in CLame CFLAC; do
+    for src in "Sources/$lib/lib/"*.c; do
+      clang -O2 -w -DHAVE_CONFIG_H -DFLAC__NO_DLL \
+        -I "Sources/$lib/include" -I "Sources/$lib/lib" \
+        -c "$src" -o "$CODEC_DIR/$lib-$(basename "$src" .c).o"
+    done
+  done
+  touch "$CODEC_STAMP"
+fi
+
 echo "Compilazione di LiveStemPlayer..."
 swiftc -O \
+  -I Sources/CLame/include \
+  -I Sources/CFLAC/include \
   "${SOURCES[@]}" \
+  "$CODEC_DIR"/*.o \
   -o "$BIN_PATH" \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$INFO_PLIST_PATH" \
   -framework CoreAudio \
