@@ -62,6 +62,36 @@ extension LiveStemBackend {
         )
     }
 
+    /// Tempo da mostrare: quanto manca alla fine del brano oppure, se vanno
+    /// avanti solo stem in loop, alla fine del giro del loop più lungo.
+    func displayedRemainingTime() -> (seconds: Double, isLoop: Bool)? {
+        let nowHostTime = mach_absolute_time()
+        var sampleRate = 44100.0
+        var stems: [StemProgress] = []
+
+        for channel in channels.prefix(6) {
+            let totalFrames = channel.totalTimelineFramesCount
+            guard totalFrames > 0 else { continue }
+
+            if let buffer = channel.loadedPCMBuffer, buffer.format.sampleRate > 0 {
+                sampleRate = buffer.format.sampleRate
+            }
+            stems.append(StemProgress(
+                isLooping: channel.isLooping,
+                totalFrames: totalFrames,
+                currentFrame: isPlaying
+                    ? channel.currentTimelineFrame(atHostTime: nowHostTime)
+                    : channel.currentPausedFrame
+            ))
+        }
+
+        if let loop = StemProgress.loopToDisplay(in: stems) {
+            let remaining = max(0, loop.totalFrames - (loop.currentFrame ?? 0))
+            return (Double(remaining) / sampleRate, true)
+        }
+        return currentTransportPosition().map { ($0.remainingSeconds, false) }
+    }
+
     /// Salta avanti/indietro di `seconds` mantenendo tutti i canali sincronizzati.
     /// In play: pausa sincronizzata, nuova posizione, ripartenza sincronizzata.
     /// Da fermo/in pausa: sposta solo il punto da cui ripartirà il PLAY.
@@ -92,6 +122,26 @@ extension LiveStemBackend {
     }
 }
 
+/// Avanzamento di uno stem, letto nello stesso istante degli altri.
+struct StemProgress: Equatable {
+    let isLooping: Bool
+    let totalFrames: Int64
+    /// nil: fermo all'inizio oppure già finito.
+    let currentFrame: Int64?
+
+    /// Il loop di cui mostrare il giro, o nil se va mostrato il tempo del brano.
+    static func loopToDisplay(in stems: [StemProgress]) -> StemProgress? {
+        let linear = stems.filter { !$0.isLooping }
+        if linear.contains(where: { $0.currentFrame != nil }) { return nil }
+
+        let loops = stems.filter { $0.isLooping }
+        let running = loops.filter { $0.currentFrame != nil }
+        // Tutto fermo all'inizio: se c'è uno stem lineare comanda lui.
+        if running.isEmpty && !linear.isEmpty { return nil }
+        return (running.isEmpty ? loops : running).max { $0.totalFrames < $1.totalFrames }
+    }
+}
+
 // MARK: - Tempo rimanente
 
 /// Ha un suo timer e un suo @State: ad ogni tick si ridisegna solo il testo
@@ -104,6 +154,7 @@ struct TransportRemainingTimeView: View {
 
     @State private var text: String = "--:--"
     @State private var isNearEnd: Bool = false
+    @State private var isLoop: Bool = false
 
     // Un timer per ogni istanza (in @State, quindi non ricreato ad ogni init).
     // Condiviso tra le istanze si fermava: passando da Prepare a Live-Set la
@@ -113,7 +164,7 @@ struct TransportRemainingTimeView: View {
     var body: some View {
         Text(text)
             .font(Font.system(size: fontSize, weight: .semibold).monospacedDigit())
-            .foregroundColor(isNearEnd ? Theme.red : Theme.text)
+            .foregroundColor(isLoop ? Theme.violet : (isNearEnd ? Theme.red : Theme.text))
             .lineLimit(1)
             .minimumScaleFactor(0.5)
             .frame(width: fontSize * 3.7, alignment: .center)
@@ -124,20 +175,18 @@ struct TransportRemainingTimeView: View {
     }
 
     private func refresh() {
-        let newText: String
-        let newNearEnd: Bool
-
-        if let position = backend.currentTransportPosition() {
-            let remaining = Int(position.remainingSeconds.rounded(.up))
-            newText = Self.format(remaining)
-            newNearEnd = backend.isPlaying && remaining <= 30
-        } else {
-            newText = "--:--"
-            newNearEnd = false
-        }
+        let time = backend.displayedRemainingTime()
+        let remaining = time.map { Int($0.seconds.rounded(.up)) }
+        let newText = remaining.map { Self.format($0) } ?? "--:--"
+        let newIsLoop = time?.isLoop ?? false
+        // La fine di un giro di loop non è la fine del brano: niente rosso.
+        let newNearEnd = backend.isPlaying && !newIsLoop && (remaining ?? .max) <= 30
 
         if newText != text {
             text = newText
+        }
+        if newIsLoop != isLoop {
+            isLoop = newIsLoop
         }
         if newNearEnd != isNearEnd {
             isNearEnd = newNearEnd
