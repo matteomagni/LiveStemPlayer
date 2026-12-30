@@ -16,6 +16,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
         window.center()
         window.title = "Live Stem Player & Mixer (macOS)"
+        // La grafica e' disegnata solo per lo sfondo scuro.
+        window.appearance = NSAppearance(named: .darkAqua)
         // L'NSHostingView NON e' il contentView della finestra: altrimenti
         // SwiftUI ricalcola min/max della finestra (layout completo extra)
         // a ogni aggiornamento (updateWindowContentSizeExtremaIfNecessary).

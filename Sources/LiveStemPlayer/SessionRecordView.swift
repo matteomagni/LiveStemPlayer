@@ -3,51 +3,61 @@ import AppKit
 import Combine
 
 /// Tasto REC con tempo trascorso e, a registrazione finita, link al file.
-struct SessionRecordView: View {
+struct RecordButton: View {
     @ObservedObject var recorder: SessionRecorder
+    let showsLastRecording: Bool
     let onToggle: () -> Void
 
     var body: some View {
-        VStack(spacing: 3) {
+        HStack(spacing: 6) {
             Button(action: onToggle) {
-                HStack(spacing: 5) {
-                    Text(recorder.isRecording ? "■" : "●")
-                        .foregroundColor(recorder.isRecording ? Color.white : Color.red)
-                    Text(recorder.isRecording ? "STOP REC" : "REC")
-                        .foregroundColor(recorder.isRecording ? Color.white : Color.primary)
+                HStack(spacing: 6) {
                     if recorder.isRecording {
+                        Rectangle()
+                            .fill(Color.white)
+                            .frame(width: 8, height: 8)
                         SessionRecordTimeView(recorder: recorder)
+                    } else {
+                        Circle()
+                            .fill(Theme.red)
+                            .frame(width: 9, height: 9)
+                        Text("Rec")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Theme.text)
                     }
                 }
-                .font(.system(size: 10.5, weight: .bold))
                 .lineLimit(1)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
-                .background(recorder.isRecording ? Color.red : Color.secondary.opacity(0.16))
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(recorder.isRecording ? Color.red : Theme.control)
                 .cornerRadius(6)
                 .contentShape(Rectangle())
             }
             .buttonStyle(PlainButtonStyle())
 
-            if recorder.errorMessage != nil {
-                Text(recorder.errorMessage ?? "")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundColor(.red)
-                    .lineLimit(3)
-            }
-
-            if !recorder.isRecording && recorder.lastRecordingURL != nil {
-                Button(action: {
+            if showsLastRecording && !recorder.isRecording && recorder.lastRecordingURL != nil {
+                FlatButton(title: "Mostra file", horizontalPadding: 8, fontSize: 11, textColor: Theme.blue) {
                     if let url = self.recorder.lastRecordingURL {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
-                }) {
-                    Text("Mostra registrazione")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(.blue)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(PlainButtonStyle())
+            }
+        }
+        .fixedSize()
+    }
+}
+
+/// Errore di registrazione, sotto il titolo del brano.
+struct RecordErrorText: View {
+    @ObservedObject var recorder: SessionRecorder
+
+    var body: some View {
+        Group {
+            if recorder.errorMessage != nil {
+                Text(recorder.errorMessage ?? "")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(Theme.red)
+                    .lineLimit(1)
             }
         }
     }

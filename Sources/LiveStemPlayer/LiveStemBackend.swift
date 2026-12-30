@@ -4128,16 +4128,6 @@ class LiveStemBackend: ObservableObject {
         persistSetlistOrder()
     }
 
-    func movePackUp(at index: Int) {
-        guard index > 0 && index < availablePacks.count else { return }
-        movePack(from: index, to: index - 1)
-    }
-
-    func movePackDown(at index: Int) {
-        guard index >= 0 && index + 1 < availablePacks.count else { return }
-        movePack(from: index, to: index + 1)
-    }
-
     // MARK: - Prepare / Live-Set Mode & Offline Pre-Insert Freeze
 
     private static func frozenFolderURL(for packFolderURL: URL) -> URL {
