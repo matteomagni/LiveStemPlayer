@@ -550,7 +550,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         label: "com.livestemplayer.faderramp",
         qos: .userInteractive
     )
-    /// Salto oltre il quale si usa la micro-rampa (~19 step MIDI su 127).
+    /// Salto oltre il quale si usa la micro-rampa (in volume, dopo la curva).
     private static let faderJumpThreshold: Float = 0.15
     private static let faderRampSteps = 4
     private static let faderRampStepMicroseconds = 2_000 // 4 x 2 ms ~ 8 ms
@@ -558,6 +558,23 @@ class AudioChannelStrip: ObservableObject, Identifiable {
     private let faderLock = NSLock()
     private var faderRampGeneration: UInt64 = 0
     private var isFaderAudioAlreadyApplied: Bool = false
+    /// Letta anche dal thread CoreMIDI: sempre sotto faderLock.
+    private var faderCurve: FaderCurve = .gradual
+
+    /// Cambia la curva e riapplica subito il volume alla posizione attuale.
+    func setFaderCurve(_ curve: FaderCurve) {
+        faderLock.lock()
+        let changed = faderCurve != curve
+        faderCurve = curve
+        faderLock.unlock()
+        if changed { updateOutputVolume() }
+    }
+
+    private func faderGain(at position: Float) -> Float {
+        faderLock.lock()
+        defer { faderLock.unlock() }
+        return faderCurve.gain(at: position)
+    }
 
     /// Sicura da chiamare da qualsiasi thread (CoreMIDI incluso).
     func applyFaderAudioFromMIDIThread(_ value: Float) {
@@ -578,8 +595,9 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         return faderRampGeneration
     }
 
-    private func setFaderNodeVolume(_ value: Float, ramped: Bool) {
-        let target = min(1.0, max(0.0, value))
+    /// `position` e' la posizione del fader (0-1); la curva la converte in volume.
+    private func setFaderNodeVolume(_ position: Float, ramped: Bool) {
+        let target = faderGain(at: position)
         let mixer = faderMixerNode
         let generation = bumpFaderRampGeneration()
         let start = min(1.0, max(0.0, mixer.outputVolume))

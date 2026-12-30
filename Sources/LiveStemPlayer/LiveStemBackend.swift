@@ -550,6 +550,17 @@ class LiveStemBackend: ObservableObject {
             syncAllChannelLEDs()
         }
     }
+    private static let faderCurveDefaultsKey = "LiveStemPlayer.faderCurve"
+    /// Curva dei fader di canale (app e Launch Control), ricordata tra un avvio e l'altro.
+    @Published var faderCurve: FaderCurve = FaderCurve(
+        rawValue: UserDefaults.standard.string(forKey: "LiveStemPlayer.faderCurve") ?? ""
+    ) ?? .gradual {
+        didSet {
+            guard faderCurve != oldValue else { return }
+            UserDefaults.standard.set(faderCurve.rawValue, forKey: Self.faderCurveDefaultsKey)
+            channels.forEach { $0.setFaderCurve(faderCurve) }
+        }
+    }
     /// Punto di misura dei meter di canale (PRE / POST), ricordato tra un avvio e l'altro.
     @Published var meterTapPoint: MeterTapPoint = MeterTapPoint(
         rawValue: UserDefaults.standard.string(forKey: "LiveStemPlayer.meterTapPoint") ?? ""
@@ -1430,8 +1441,10 @@ class LiveStemBackend: ObservableObject {
             "Aux 2 Return"
         ]
 
-        channels = channelNames.enumerated().map { index, name in
-            AudioChannelStrip(index: index, roleName: name)
+        channels = channelNames.enumerated().map { index, name -> AudioChannelStrip in
+            let channel = AudioChannelStrip(index: index, roleName: name)
+            channel.setFaderCurve(faderCurve)
+            return channel
         }
         applyInsertBypassPolicy()
     }

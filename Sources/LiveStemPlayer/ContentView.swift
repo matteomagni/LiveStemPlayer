@@ -199,6 +199,10 @@ struct SettingsModalView: View {
 
                     Divider()
 
+                    faderCurveSection
+
+                    Divider()
+
                     launchControlSection
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -215,6 +219,28 @@ struct SettingsModalView: View {
             }
         }
         .padding(20)
+    }
+
+    /// Curva dei fader di canale: vale nell'app e sul Launch Control.
+    private var faderCurveSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Curva dei fader")
+                .font(.system(size: 12, weight: .bold))
+
+            Text("Graduale: sfumature regolari, a metà corsa -12 dB. Rapida: il suono entra appena alzi, a metà corsa -2,5 dB.")
+                .font(.system(size: 10))
+                .foregroundColor(Color.secondary)
+                .lineLimit(2)
+
+            Picker("", selection: $backend.faderCurve) {
+                ForEach(FaderCurve.allCases, id: \.self) { curve in
+                    Text(curve.displayName).tag(curve)
+                }
+            }
+            .pickerStyle(SegmentedPickerStyle())
+            .labelsHidden()
+            .frame(width: 200)
+        }
     }
 
     /// Template del Launch Control XL a cui mandare i colori dei LED.
