@@ -7,8 +7,8 @@ struct StemSeparationView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button(action: pickSongs) {
-                Text(separator.isBusy ? "Aggiungi brani da separare..." : "Separa in stem...")
+            Button(action: pickSong) {
+                Text(separator.isBusy ? "Separa un altro brano..." : "Separa in stem...")
                     .font(.system(size: 10.5, weight: .medium))
                     .frame(maxWidth: .infinity)
             }
@@ -64,37 +64,31 @@ struct StemSeparationView: View {
         .buttonStyle(PlainButtonStyle())
     }
 
-    private func pickSongs() {
-        if separator.baseFolder == nil && !pickBaseFolder() { return }
-
+    /// Sceglie il file, chiede il titolo e avvia (o accoda) la separazione.
+    private func pickSong() {
         let panel = NSOpenPanel()
-        panel.title = "Separa in stem: scegli uno o più brani"
-        panel.prompt = "Separa"
+        panel.title = "Separa in stem: scegli un brano"
+        panel.prompt = "Scegli"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
+        panel.allowsMultipleSelection = false
         panel.allowedFileTypes = StemSeparator.songExtensions
-        guard panel.runModal() == .OK else { return }
-        separator.enqueue(panel.urls)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let title = askTitle(for: url) else { return }
+        separator.enqueue(url, title: title)
     }
 
-    /// Chiede dove sono Python e modello quando non sono in ~/LiveStemSeparation.
-    private func pickBaseFolder() -> Bool {
-        let panel = NSOpenPanel()
-        panel.title = "Dove si trova la cartella LiveStemSeparation?"
-        panel.message = "Scegli la cartella LiveStemSeparation (quella con \"venv\" e \"models\"). "
-            + "Se non ce l'hai, lancia prima Tools/installa_separazione.sh."
-        panel.prompt = "Usa questa"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return false }
-        if separator.setBaseFolder(url) { return true }
+    private func askTitle(for url: URL) -> String? {
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = url.deletingPathExtension().lastPathComponent
 
         let alert = NSAlert()
-        alert.messageText = "Cartella non valida"
-        alert.informativeText = "In \(url.lastPathComponent) mancano \"venv\" o il modello BS-RoFormer."
-        alert.runModal()
-        return false
+        alert.messageText = "Titolo dello stempack"
+        alert.informativeText = "I 4 stem compariranno in playlist con questo nome."
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Separa")
+        alert.addButton(withTitle: "Annulla")
+        alert.window.initialFirstResponder = field
+        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
     }
 }

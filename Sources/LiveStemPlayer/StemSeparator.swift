@@ -2,7 +2,7 @@ import Foundation
 import Combine
 
 /// Separa brani in 4 stem (bass, drums, other, vocals) lanciando
-/// Tools/separa4.py come processo esterno a bassa priorità, un brano alla
+/// separa4.py come processo esterno a bassa priorità, un brano alla
 /// volta. Ogni brano finito diventa un nuovo stem pack.
 ///
 /// E' un ObservableObject separato dal backend perché l'avanzamento non deve
@@ -12,7 +12,8 @@ final class StemSeparator: ObservableObject {
     struct Job: Identifiable {
         let id = UUID()
         let songURL: URL
-        var name: String { return songURL.deletingPathExtension().lastPathComponent }
+        /// Titolo scelto dall'utente: diventa il nome dello stem pack.
+        let name: String
     }
 
     static let stemNames = ["bass", "drums", "other", "vocals"]
@@ -25,6 +26,8 @@ final class StemSeparator: ObservableObject {
     @Published private(set) var message: String? = nil
     @Published private(set) var messageIsError: Bool = false
 
+    /// Cartella con Python, modello e separa4.py inclusi nell'app.
+    var componentsProvider: () -> URL? = { StemSeparator.bundledComponents() }
     /// Cartella StemPacks attiva, letta all'inizio di ogni brano.
     var packsRootProvider: () -> URL? = { nil }
     /// Chiamata quando un nuovo pack e' pronto.
@@ -35,78 +38,57 @@ final class StemSeparator: ObservableObject {
     private var pendingLine = ""
     private var lastLine = ""
     private var sleepActivity: NSObjectProtocol? = nil
-    private let defaults: UserDefaults
 
     var isBusy: Bool { return currentJob != nil }
 
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-    }
+    // MARK: - Componenti (Python, modello e separa4.py)
 
-    // MARK: - Componenti (Python + modello)
-
-    private static let baseFolderDefaultsKey = "stemSeparationFolder"
     private static let modelPath =
         "models/roformer-model-bs-roformer-sw-by-jarredou/BS-Rofo-SW-Fixed.ckpt"
 
-    private static func pythonURL(in base: URL) -> URL {
-        return base.appendingPathComponent("venv/bin/python")
-    }
-
-    static func isValidBaseFolder(_ url: URL) -> Bool {
+    /// Cartella StemSeparation dell'app, preparata da build_and_run.sh: in
+    /// Contents/Resources di una .app, oppure accanto all'eseguibile.
+    static func bundledComponents() -> URL? {
         let fm = FileManager.default
-        return fm.isExecutableFile(atPath: pythonURL(in: url).path) &&
-            fm.fileExists(atPath: url.appendingPathComponent(modelPath).path)
-    }
-
-    /// Cartella LiveStemSeparation: quella scelta dall'utente o ~/LiveStemSeparation.
-    var baseFolder: URL? {
-        var candidates: [URL] = []
-        if let saved = defaults.string(forKey: Self.baseFolderDefaultsKey) {
-            candidates.append(URL(fileURLWithPath: saved, isDirectory: true))
-        }
-        candidates.append(
-            URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-                .appendingPathComponent("LiveStemSeparation", isDirectory: true)
-        )
-        return candidates.first { Self.isValidBaseFolder($0) }
-    }
-
-    func setBaseFolder(_ url: URL) -> Bool {
-        guard Self.isValidBaseFolder(url) else { return false }
-        defaults.set(url.path, forKey: Self.baseFolderDefaultsKey)
-        return true
-    }
-
-    /// separa4.py: nel repo (Tools/), dentro la .app o nella cartella dei componenti.
-    private static func scriptURL(base: URL) -> URL? {
-        let fm = FileManager.default
-        var candidates: [URL] = []
-        if let resources = Bundle.main.resourceURL {
-            candidates.append(resources.appendingPathComponent("separa4.py"))
-        }
-        let roots = [
-            URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true),
-            URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        let folders = [
+            Bundle.main.resourceURL,
+            Bundle.main.executableURL?.deletingLastPathComponent()
         ]
-        for root in roots {
-            var folder = root.standardizedFileURL
-            for _ in 0..<6 {
-                candidates.append(folder.appendingPathComponent("Tools/separa4.py"))
-                folder.deleteLastPathComponent()
+        return folders
+            .compactMap { $0?.appendingPathComponent("StemSeparation", isDirectory: true) }
+            .first {
+                fm.isExecutableFile(atPath: $0.appendingPathComponent("venv/bin/python").path) &&
+                    fm.fileExists(atPath: $0.appendingPathComponent(modelPath).path) &&
+                    fm.fileExists(atPath: $0.appendingPathComponent("separa4.py").path)
             }
+    }
+
+    /// Nome di cartella valido a partire dal titolo scritto dall'utente.
+    static func packName(fromTitle title: String, songURL: URL) -> String {
+        func clean(_ text: String) -> String {
+            let safe = text
+                .components(separatedBy: CharacterSet(charactersIn: "/:").union(.newlines))
+                .joined(separator: "-")
+                .trimmingCharacters(in: .whitespaces)
+            // Un punto iniziale renderebbe il pack invisibile.
+            return String(safe.drop { $0 == "." }.prefix(120))
+                .trimmingCharacters(in: .whitespaces)
         }
-        candidates.append(base.appendingPathComponent("separa4.py"))
-        return candidates.first { fm.fileExists(atPath: $0.path) }
+        let name = clean(title)
+        if !name.isEmpty { return name }
+        let fallback = clean(songURL.deletingPathExtension().lastPathComponent)
+        return fallback.isEmpty ? "Brano" : fallback
     }
 
     // MARK: - Coda
 
-    func enqueue(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
+    func enqueue(_ songURL: URL, title: String) {
         message = nil
         messageIsError = false
-        queuedJobs.append(contentsOf: urls.map { Job(songURL: $0) })
+        queuedJobs.append(Job(
+            songURL: songURL,
+            name: Self.packName(fromTitle: title, songURL: songURL)
+        ))
         startNextIfIdle()
     }
 
@@ -155,9 +137,9 @@ final class StemSeparator: ObservableObject {
         guard currentJob == nil, !isPaused, !queuedJobs.isEmpty else { return }
         let job = queuedJobs.removeFirst()
 
-        guard let base = baseFolder, let script = Self.scriptURL(base: base) else {
+        guard let base = componentsProvider() else {
             queuedJobs = []
-            report("Componenti per la separazione non trovati: lancia Tools/installa_separazione.sh.", isError: true)
+            report("Separazione non inclusa in questa build: rilancia build_and_run.sh e controlla i messaggi.", isError: true)
             return
         }
         guard let root = packsRootProvider() else {
@@ -173,7 +155,8 @@ final class StemSeparator: ObservableObject {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/nice")
         process.arguments = [
             "-n", "19",
-            Self.pythonURL(in: base).path, script.path,
+            base.appendingPathComponent("venv/bin/python").path,
+            base.appendingPathComponent("separa4.py").path,
             job.songURL.path, workURL.path,
             "--models", base.appendingPathComponent("models").path
         ]

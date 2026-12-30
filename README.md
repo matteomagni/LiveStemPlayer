@@ -4,14 +4,12 @@ A description of this package.
 
 ## Separazione in stem
 
-Il pulsante "Separa in stem..." (colonna Playlist) crea uno stempack a 4 tracce
-(bass, drums, other, vocals) con il modello BS-RoFormer SW. Prima di usarlo la
-prima volta, con [Python 3.11.9](https://www.python.org/downloads/release/python-3119/)
-installato:
+"Separa in stem..." (colonna Playlist) chiede un brano e un titolo, e crea uno
+stempack a 4 tracce (bass, drums, other, vocals) con il modello BS-RoFormer SW.
 
-```bash
-Tools/installa_separazione.sh
-```
+La prima build con `build_and_run.sh` prepara Python e modello accanto all'app
+(`StemSeparation/`): serve [Python 3.11.9](https://www.python.org/downloads/release/python-3119/)
+installato. Il modello, circa 700 MB, viene scaricato solo se non e' gia' sul Mac.
 
 I pesi del modello non hanno una licenza dichiarata: vanno bene per uso
 personale, da chiarire prima di distribuire l'app.

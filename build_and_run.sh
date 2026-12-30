@@ -78,6 +78,11 @@ swiftc -O \
   -framework SwiftUI \
   -framework AppKit
 
+# Python, modello e script di "Separa in stem...". Se qualcosa manca (per
+# esempio la rete) l'app funziona lo stesso, senza la separazione.
+Tools/prepara_separazione.sh "$OUT_DIR/StemSeparation" ||
+  echo "ATTENZIONE: \"Separa in stem...\" non sara' disponibile in questa build."
+
 if [[ "${1:-}" == "--build-only" ]]; then
   echo "Build completata: $BIN_PATH"
   exit 0

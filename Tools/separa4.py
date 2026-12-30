@@ -2,7 +2,7 @@
 """Separa un brano in 4 stem (bass, drums, other, vocals) con BS-RoFormer SW.
 
 Uso:
-  ~/LiveStemSeparation/venv/bin/python Tools/separa4.py brano.wav cartella_uscita [--overlap 0.15]
+  venv/bin/python separa4.py brano.wav cartella_uscita [--overlap 0.15] [--models models]
 
 "other" e' la somma di other + chitarra + piano del modello. Rispetto al
 comando del pacchetto: blocchi meno sovrapposti, nessun blocco sprecato sui
@@ -105,7 +105,7 @@ def main():
     p.add_argument("out", type=pathlib.Path)
     p.add_argument("--overlap", type=float, default=0.15, help="0.05-0.5, predefinito 0.15")
     p.add_argument("--models", type=pathlib.Path,
-                   default=pathlib.Path.home() / "LiveStemSeparation" / "models")
+                   default=pathlib.Path(__file__).resolve().parent / "models")
     a = p.parse_args()
     if not 0.05 <= a.overlap <= 0.5:
         p.error("--overlap deve stare tra 0.05 e 0.5")
@@ -113,7 +113,7 @@ def main():
         p.error("file non trovato: %s" % a.song)
     ckpt = a.models / SLUG / "BS-Rofo-SW-Fixed.ckpt"
     if not ckpt.is_file():
-        p.error("modello non trovato in %s: lancia prima installa_separazione.sh" % ckpt)
+        p.error("modello non trovato in %s: rilancia build_and_run.sh" % ckpt)
     torch.set_flush_denormal(True)
     start = time.time()
     with tempfile.TemporaryDirectory() as tmp:
