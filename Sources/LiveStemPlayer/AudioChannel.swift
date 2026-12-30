@@ -770,6 +770,14 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         return generation
     }
 
+    /// Sfuma il ramo wet del PAD prima di sostituirne il plugin a motore acceso.
+    /// Ritorna true se c'era un PAD attivo (il chiamante aspetta la rampa).
+    func fadeOutInsertBeforeSwap() -> Bool {
+        guard insertFXNode != nil, insertOutputAdapter.outputVolume > 0.0 else { return false }
+        crossfadeInsert(toWet: false)
+        return true
+    }
+
     /// Coda seriale per i toggle ON/BYP chiesti dall'utente (UI o MIDI).
     /// shouldBypassEffect su plugin AUv2 (Waves, ecc.) puo' bloccare per
     /// 100-200 ms (reset interno / lock col render thread): fuori dal main
