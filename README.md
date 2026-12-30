@@ -1,3 +1,15 @@
 # LiveStemPlayer
 
 A description of this package.
+
+## Separazione in stem
+
+"Separa in stem..." (colonna Playlist) chiede un brano e un titolo, e crea uno
+stempack a 4 tracce (bass, drums, other, vocals) con il modello BS-RoFormer SW.
+
+La prima build con `build_and_run.sh` prepara Python e modello accanto all'app
+(`StemSeparation/`): serve [Python 3.11.9](https://www.python.org/downloads/release/python-3119/)
+installato. Il modello, circa 700 MB, viene scaricato solo se non e' gia' sul Mac.
+
+I pesi del modello non hanno una licenza dichiarata: vanno bene per uso
+personale, da chiarire prima di distribuire l'app.

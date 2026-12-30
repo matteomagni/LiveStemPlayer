@@ -2501,6 +2501,8 @@ struct LeftTrackLoaderView: View {
         }
         .disabled(backend.isLoadingPack || backend.isFreezingPack || backend.isImportingPack)
 
+        StemSeparationView(separator: backend.stemSeparator)
+
         Button(action: {
             backend.saveCurrentPackConfigurationAndFreeze()
         }) {

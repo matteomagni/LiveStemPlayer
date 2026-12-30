@@ -13,10 +13,12 @@ SOURCES=(
   "Sources/LiveStemPlayer/AudioChannel.swift"
   "Sources/LiveStemPlayer/SessionFileWriters.swift"
   "Sources/LiveStemPlayer/SessionRecorder.swift"
+  "Sources/LiveStemPlayer/StemSeparator.swift"
   "Sources/LiveStemPlayer/LiveStemBackend.swift"
   "Sources/LiveStemPlayer/AUPluginCatalog.swift"
   "Sources/LiveStemPlayer/TransportClock.swift"
   "Sources/LiveStemPlayer/SessionRecordView.swift"
+  "Sources/LiveStemPlayer/StemSeparationView.swift"
   "Sources/LiveStemPlayer/ContentView.swift"
   "Sources/LiveStemPlayer/main.swift"
 )
@@ -75,6 +77,11 @@ swiftc -O \
   -framework CoreAudioKit \
   -framework SwiftUI \
   -framework AppKit
+
+# Python, modello e script di "Separa in stem...". Se qualcosa manca (per
+# esempio la rete) l'app funziona lo stesso, senza la separazione.
+Tools/prepara_separazione.sh "$OUT_DIR/StemSeparation" ||
+  echo "ATTENZIONE: \"Separa in stem...\" non sara' disponibile in questa build."
 
 if [[ "${1:-}" == "--build-only" ]]; then
   echo "Build completata: $BIN_PATH"
