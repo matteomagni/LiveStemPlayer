@@ -68,14 +68,14 @@ private struct SessionRecordTimeView: View {
     let recorder: SessionRecorder
     @State private var text: String = "00:00"
 
-    private static let ticker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+    @State private var ticker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Text(text)
             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
             .foregroundColor(.white)
             .onAppear(perform: refresh)
-            .onReceive(Self.ticker) { _ in
+            .onReceive(ticker) { _ in
                 self.refresh()
             }
     }
@@ -99,7 +99,7 @@ struct SessionRecordingSettingsView: View {
     @ObservedObject var recorder: SessionRecorder
     @State private var spaceText: String = ""
 
-    private static let ticker = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+    @State private var ticker = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -150,7 +150,7 @@ struct SessionRecordingSettingsView: View {
             }
         }
         .onAppear(perform: refreshSpace)
-        .onReceive(Self.ticker) { _ in
+        .onReceive(ticker) { _ in
             self.refreshSpace()
         }
     }

@@ -105,8 +105,10 @@ struct TransportRemainingTimeView: View {
     @State private var text: String = "--:--"
     @State private var isNearEnd: Bool = false
 
-    // Un solo timer condiviso (statico) per non ricrearlo ad ogni init della view.
-    private static let ticker = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
+    // Un timer per ogni istanza (in @State, quindi non ricreato ad ogni init).
+    // Condiviso tra le istanze si fermava: passando da Prepare a Live-Set la
+    // vista viene sostituita, resta senza iscritti e autoconnect() lo spegne.
+    @State private var ticker = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Text(text)
@@ -116,7 +118,7 @@ struct TransportRemainingTimeView: View {
             .minimumScaleFactor(0.5)
             .frame(width: fontSize * 3.7, alignment: .center)
             .onAppear(perform: refresh)
-            .onReceive(Self.ticker) { _ in
+            .onReceive(ticker) { _ in
                 self.refresh()
             }
     }
