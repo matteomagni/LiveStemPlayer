@@ -11,6 +11,11 @@ I brani si riordinano trascinandoli e la ✕ li toglie dalla scaletta senza canc
 Le scalette stanno in `scalette.json`, dentro la cartella StemPacks. Uno stempack nuovo
 nella cartella entra da solo in fondo alla scaletta attiva.
 
+## Importare file ogg
+
+"Importa stempack..." accetta anche i file ogg, sia Vorbis sia Opus (`.ogg`, `.oga`, `.opus`),
+mono o stereo, e li converte in WAV dentro lo stempack. I file originali non vengono toccati.
+
 ## Separazione in stem
 
 "Separa in stem..." (menu "+ Brano" della Scaletta) chiede un brano e un titolo, e crea uno

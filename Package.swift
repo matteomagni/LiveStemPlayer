@@ -20,8 +20,20 @@ let package = Package(
             cSettings: [.define("HAVE_CONFIG_H"), .define("FLAC__NO_DLL"), .headerSearchPath("lib")]
         ),
         .target(
+            name: "COgg",
+            exclude: ["COPYING.ogg", "COPYING.opus", "COPYING.opusfile", "COPYING.vorbis"],
+            cSettings: [
+                .define("HAVE_CONFIG_H"),
+                .headerSearchPath("lib"),
+                .headerSearchPath("lib/inc"),
+                .headerSearchPath("lib/opus"),
+                .headerSearchPath("lib/opus/celt"),
+                .headerSearchPath("lib/opus/silk")
+            ]
+        ),
+        .target(
             name: "LiveStemPlayer",
-            dependencies: ["CLame", "CFLAC"]
+            dependencies: ["CLame", "CFLAC", "COgg"]
         )
     ]
 )
