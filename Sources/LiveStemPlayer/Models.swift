@@ -44,6 +44,9 @@ struct ChannelEQSettings: Codable {
     var isInsertActive: Bool? = nil
     var aux1Send: Double? = nil
     var aux2Send: Double? = nil
+    /// Pan del canale: -100 = tutto a sinistra, 0 = centro, +100 = tutto a destra.
+    /// nil = centro / metadata precedente al pan.
+    var pan: Float? = nil
 
     init(
         gainDB: Float = 0.0,
@@ -74,7 +77,8 @@ struct ChannelEQSettings: Codable {
         isLooping: Bool = false,
         isInsertActive: Bool? = nil,
         aux1Send: Double? = nil,
-        aux2Send: Double? = nil
+        aux2Send: Double? = nil,
+        pan: Float? = nil
     ) {
         self.gainDB = gainDB
         self.lowGainDB = lowGainDB
@@ -105,6 +109,7 @@ struct ChannelEQSettings: Codable {
         self.isInsertActive = isInsertActive
         self.aux1Send = aux1Send
         self.aux2Send = aux2Send
+        self.pan = pan
     }
 
     init(from decoder: Decoder) throws {
@@ -138,6 +143,7 @@ struct ChannelEQSettings: Codable {
         isInsertActive = try container.decodeIfPresent(Bool.self, forKey: .isInsertActive)
         aux1Send = try container.decodeIfPresent(Double.self, forKey: .aux1Send)
         aux2Send = try container.decodeIfPresent(Double.self, forKey: .aux2Send)
+        pan = try container.decodeIfPresent(Float.self, forKey: .pan)
     }
 }
 

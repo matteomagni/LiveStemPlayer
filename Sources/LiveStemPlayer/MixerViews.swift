@@ -712,21 +712,21 @@ struct ChannelTrackShiftView: View {
         Button(action: {
             self.isPanelOpen.toggle()
         }) {
-            HStack(spacing: 4) {
+            VStack(spacing: 2) {
                 Text("Beat shift")
                     .font(.system(size: 11))
                     .foregroundColor(Theme.dim)
                     .lineLimit(1)
-
-                Spacer(minLength: 0)
+                    .minimumScaleFactor(0.8)
 
                 Text(formattedShiftText)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(shiftBeats == 0 ? Theme.text : Theme.amber)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
             .background(shiftBeats == 0 ? Theme.control : Theme.amber.opacity(0.20))
             .cornerRadius(6)
             .contentShape(Rectangle())

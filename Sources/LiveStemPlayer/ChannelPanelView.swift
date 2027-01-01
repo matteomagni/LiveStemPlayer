@@ -73,9 +73,11 @@ struct ChannelPanelView: View {
             }
             .frame(height: 24)
 
-            HStack(spacing: 14) {
+            HStack(spacing: 6) {
                 ChannelKnob.gain.view(for: channel, diameter: 52)
-                    .frame(width: 60)
+                    .frame(width: 54)
+                ChannelKnob.pan.view(for: channel, diameter: 52)
+                    .frame(width: 54)
 
                 if channel.index < 6 {
                     ChannelTrackShiftView(
