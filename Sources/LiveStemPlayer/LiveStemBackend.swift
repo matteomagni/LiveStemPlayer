@@ -1257,14 +1257,14 @@ class LiveStemBackend: ObservableObject {
             onBus: 0,
             bufferSize: 1024,
             format: nil
-        ) { buffer, when in
+        ) { [weak tapNode] buffer, when in
             let frameCount = Int(buffer.frameLength)
             guard frameCount > 0,
                   let channelData = buffer.floatChannelData else {
                 return
             }
 
-            recorder.process(buffer, at: when)
+            recorder.process(buffer, at: when, from: tapNode)
 
             let channelCount = Int(buffer.format.channelCount)
             var overallPeak: Float = 0.0
@@ -1310,13 +1310,60 @@ class LiveStemBackend: ObservableObject {
         masterTapGlitchTracker.resetTiming()
     }
 
+    /// In Live-Set, o senza tracce caricate, registra da subito quello che esce.
+    /// In Prepare fa un bounce: riparte da solo dal tempo zero.
     func toggleSessionRecording() {
         if sessionRecorder.isRecording {
             sessionRecorder.stop()
+        } else if operatingMode == .prepare && hasAnyLoadedStem {
+            startAlignedRecording()
         } else {
             startEngine()
             sessionRecorder.start()
         }
+    }
+
+    /// Fa partire le tracce da zero e registra un file il cui primo campione
+    /// coincide con l'inizio dei file originali.
+    private func startAlignedRecording() {
+        guard !isLoadingPack else {
+            sessionRecorder.reportCannotStart("REC: attendi la fine del caricamento")
+            return
+        }
+
+        for channel in channels {
+            channel.clearPausedPosition()
+        }
+
+        startLoadedChannelsSynchronously { startHostTime in
+            let latency = self.masterOutputLatencySeconds()
+            print(String(format: "[REC] Ritardo dei plugin compensato: %.2f ms", latency * 1000))
+            self.sessionRecorder.start(alignment: SessionAlignment(
+                zeroHostSeconds: AVAudioTime.seconds(forHostTime: startHostTime) + latency,
+                leadingSilenceSeconds: self.activePackTrimSeconds
+            ))
+        }
+
+        if !sessionRecorder.isRecording {
+            sessionRecorder.reportCannotStart("REC: riproduzione non avviata")
+        }
+    }
+
+    /// Ritardo dei plugin dalle tracce all'uscita master. L'engine non lo
+    /// compensa: fra le tracce attive con ritardi diversi vale il minore.
+    private func masterOutputLatencySeconds() -> Double {
+        func latency(_ node: AVAudioUnit?) -> Double {
+            guard let value = node?.auAudioUnit.latency, value.isFinite, value > 0 else { return 0 }
+            return value
+        }
+
+        let channelLatencies = channels.prefix(6)
+            .filter { $0.totalTimelineFramesCount > 0 && !$0.isMuted }
+            .map { channel in
+                (channel.isPreInsertActive ? latency(channel.preInsertFXNode) : 0)
+                    + (channel.isInsertActive ? latency(channel.insertFXNode) : 0)
+            }
+        return (channelLatencies.min() ?? 0) + latency(masterFXNode)
     }
 
     private func setupMeterTimer() {
@@ -8516,7 +8563,8 @@ class LiveStemBackend: ObservableObject {
     }
 
     // MARK: - Trasporto e Navigazione Brani
-    private func startLoadedChannelsSynchronously() {
+    /// `onScheduled` riceve l'istante in cui le tracce partono da zero.
+    private func startLoadedChannelsSynchronously(onScheduled: ((UInt64) -> Void)? = nil) {
         PerfLogger.shared.withContext("playAll(start)") {
             let t0 = HostTimeClock.nowTicks()
             startEngine()
@@ -8553,6 +8601,7 @@ class LiveStemBackend: ObservableObject {
             for channel in channelsToStart {
                 channel.startAtHostTime(startHostTime)
             }
+            onScheduled?(startHostTime)
             let t3 = HostTimeClock.nowTicks()
 
             isPlaying = true
