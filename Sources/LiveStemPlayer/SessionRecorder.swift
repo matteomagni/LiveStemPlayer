@@ -21,6 +21,8 @@ final class SessionRecorder: ObservableObject {
     private let lock = NSLock()
     /// Protetto da `lock`: letto dal thread del tap, scritto dal main thread.
     private var activeTake: SessionTakeWriter?
+    /// Protetto da `lock`: istante zero finché il file non è allineato.
+    private var pendingZeroHostSeconds: Double?
 
     // MARK: - Impostazioni (valgono dalla registrazione successiva)
 
@@ -89,7 +91,8 @@ final class SessionRecorder: ObservableObject {
 
     // MARK: - Main thread
 
-    func start() {
+    /// Con `alignment` il file inizia esattamente dal tempo zero delle tracce.
+    func start(alignment: SessionAlignment? = nil) {
         guard !isRecording else { return }
 
         let now = Date()
@@ -98,7 +101,8 @@ final class SessionRecorder: ObservableObject {
         let take = SessionTakeWriter(
             directory: directoryAvailable ? recordingsDirectory : Self.defaultDirectory,
             baseName: "Sessione \(Self.nameFormatter.string(from: now))",
-            format: format
+            format: format,
+            alignment: alignment
         )
         startDate = now
         errorMessage = directoryAvailable
@@ -108,10 +112,16 @@ final class SessionRecorder: ObservableObject {
 
         lock.lock()
         activeTake = take
+        pendingZeroHostSeconds = alignment?.zeroHostSeconds
         lock.unlock()
 
         isRecording = true
         print("[REC] Registrazione avviata")
+    }
+
+    func reportCannotStart(_ message: String) {
+        guard !isRecording else { return }
+        errorMessage = message
     }
 
     func stop() {
@@ -173,7 +183,27 @@ final class SessionRecorder: ObservableObject {
 
     // MARK: - Thread del tap
 
-    func process(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
+    func process(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime, from node: AVAudioNode?) {
+        lock.lock()
+        let zero = pendingZeroHostSeconds
+        lock.unlock()
+
+        // Solo per i primi blocchi, fuori dal lock.
+        var hostSeconds = Self.hostSeconds(of: when)
+        if let zero = zero, let raw = hostSeconds {
+            let precise = Self.preciseHostSeconds(of: when, raw: raw, renderTime: node?.lastRenderTime)
+            hostSeconds = precise
+            if precise + Double(buffer.frameLength) / buffer.format.sampleRate > zero {
+                print(String(
+                    format: "[REC] Allineato al tempo zero (correzione orario del blocco: %.2f ms)",
+                    (precise - raw) * 1000
+                ))
+                lock.lock()
+                pendingZeroHostSeconds = nil
+                lock.unlock()
+            }
+        }
+
         lock.lock()
         defer { lock.unlock() }
         guard let take = activeTake else { return }
@@ -187,9 +217,6 @@ final class SessionRecorder: ObservableObject {
             ? Self.copy(data[1], frames: frames, stride: buffer.stride)
             : left
         let sampleRate = buffer.format.sampleRate
-        let hostSeconds: Double? = when.isHostTimeValid
-            ? AVAudioTime.seconds(forHostTime: when.hostTime)
-            : nil
 
         // Accodato dentro il lock: STOP non può infilarsi prima di questo blocco.
         writeQueue.async { [weak self] in
@@ -199,6 +226,27 @@ final class SessionRecorder: ObservableObject {
                 self?.handleWriteFailure(error, take: take)
             }
         }
+    }
+
+    private static func hostSeconds(of time: AVAudioTime) -> Double? {
+        return time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime) : nil
+    }
+
+    /// Un blocco del tap raccoglie più cicli di render e il suo hostTime può
+    /// riferirsi all'inizio del ciclo, non al primo campione. Il sampleTime è
+    /// esatto: lo si converte usando come riferimento l'ultimo render del nodo.
+    private static func preciseHostSeconds(
+        of when: AVAudioTime,
+        raw: Double,
+        renderTime: AVAudioTime?
+    ) -> Double {
+        guard let render = renderTime,
+              let renderSeconds = hostSeconds(of: render),
+              when.isSampleTimeValid, render.isSampleTimeValid,
+              when.sampleRate > 0, when.sampleRate == render.sampleRate else { return raw }
+        let precise = renderSeconds + Double(when.sampleTime - render.sampleTime) / when.sampleRate
+        // Uno scarto più grande vorrebbe dire riferimenti diversi: non fidarsi.
+        return abs(precise - raw) < 0.05 ? precise : raw
     }
 
     private static func copy(_ source: UnsafeMutablePointer<Float>, frames: Int, stride: Int) -> [Float] {

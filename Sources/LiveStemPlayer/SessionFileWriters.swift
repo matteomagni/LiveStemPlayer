@@ -376,6 +376,16 @@ final class SessionMP3Writer: SessionAudioWriter {
 
 // MARK: - Registrazione completa
 
+/// Allineamento del file alle tracce.
+struct SessionAlignment {
+    /// Istante in cui il tempo zero delle tracce passa dall'uscita master,
+    /// ritardo dei plugin compreso.
+    let zeroHostSeconds: Double
+    /// Silenzio in testa pari al Trim del pack: così il file coincide con i
+    /// file originali, che il Trim accorcia solo in riproduzione.
+    let leadingSilenceSeconds: Double
+}
+
 /// Una registrazione (da REC a STOP). Di norma è un solo file; ne apre un altro
 /// ("parte 2", "parte 3"...) se WAV o AIFF arrivano al limite di 4 GB o se
 /// cambia la frequenza di campionamento.
@@ -393,14 +403,17 @@ final class SessionTakeWriter {
     private var writerSampleRate = 0.0
     private var part = 0
     private var expectedHostSeconds: Double?
+    private var pendingAlignment: SessionAlignment?
     private(set) var urls: [URL] = []
 
     init(
         directory: URL,
         baseName: String,
         format: SessionRecordingFormat,
+        alignment: SessionAlignment? = nil,
         maxDataBytes: Int = SessionPCMWriter.formatMaxDataBytes
     ) {
+        self.pendingAlignment = alignment
         self.directory = directory
         self.baseName = baseName
         self.format = format
@@ -413,21 +426,59 @@ final class SessionTakeWriter {
     func append(left: [Float], right: [Float], sampleRate: Double, hostSeconds: Double?) throws {
         guard !left.isEmpty, left.count == right.count, sampleRate > 0 else { return }
 
+        if let alignment = pendingAlignment {
+            try appendAligned(
+                alignment, left: left, right: right, sampleRate: sampleRate, hostSeconds: hostSeconds
+            )
+            return
+        }
+
         if let start = hostSeconds, let expected = expectedHostSeconds {
             let gap = min(start - expected, Self.maxGapSeconds)
             if gap > Self.minGapSeconds {
-                var missing = Int((gap * sampleRate).rounded())
-                while missing > 0 {
-                    let silence = [Float](repeating: 0, count: min(missing, 4096))
-                    try currentWriter(sampleRate: sampleRate, frames: silence.count)
-                        .append(left: silence, right: silence)
-                    missing -= silence.count
-                }
+                try appendSilence(frames: Int((gap * sampleRate).rounded()), sampleRate: sampleRate)
             }
         }
 
         try currentWriter(sampleRate: sampleRate, frames: left.count).append(left: left, right: right)
         expectedHostSeconds = hostSeconds.map { $0 + Double(left.count) / sampleRate }
+    }
+
+    /// Primo blocco di una registrazione allineata: scarta quello che precede
+    /// il tempo zero oppure, se il blocco inizia dopo, aggiunge il silenzio
+    /// mancante. Al campione, senza la tolleranza usata per i buchi.
+    private func appendAligned(
+        _ alignment: SessionAlignment,
+        left: [Float],
+        right: [Float],
+        sampleRate: Double,
+        hostSeconds: Double?
+    ) throws {
+        let start = hostSeconds ?? alignment.zeroHostSeconds
+        let early = ((alignment.zeroHostSeconds - start) * sampleRate).rounded()
+        guard early < Double(left.count) else { return }
+        pendingAlignment = nil
+
+        let drop = max(0, Int(early))
+        let late = max(0, Int(max(early, -Self.maxGapSeconds * sampleRate) * -1))
+        let lead = Int((max(0, alignment.leadingSilenceSeconds) * sampleRate).rounded())
+        try appendSilence(frames: lead + late, sampleRate: sampleRate)
+        try append(
+            left: Array(left[drop...]),
+            right: Array(right[drop...]),
+            sampleRate: sampleRate,
+            hostSeconds: hostSeconds.map { $0 + Double(drop) / sampleRate }
+        )
+    }
+
+    private func appendSilence(frames: Int, sampleRate: Double) throws {
+        var missing = frames
+        while missing > 0 {
+            let silence = [Float](repeating: 0, count: min(missing, 4096))
+            try currentWriter(sampleRate: sampleRate, frames: silence.count)
+                .append(left: silence, right: silence)
+            missing -= silence.count
+        }
     }
 
     func close() {
