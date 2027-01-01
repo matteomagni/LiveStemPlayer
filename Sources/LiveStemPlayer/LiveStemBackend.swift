@@ -1767,6 +1767,7 @@ class LiveStemBackend: ObservableObject {
             connectInsertStage(channel)
             channel.insertInputAdapter.outputVolume = 1.0
             channel.applyInsertBypassState()
+            channel.applyPan()
         }
     }
 
@@ -4752,7 +4753,8 @@ class LiveStemBackend: ObservableObject {
                     isLooping: channel.isLooping,
                     isInsertActive: channel.isInsertActive,
                     aux1Send: nil, // mandate AUX: seguono il controller, non il pack
-                    aux2Send: nil
+                    aux2Send: nil,
+                    pan: Float(channel.panValue)
                 )
             }
 
@@ -4776,7 +4778,8 @@ class LiveStemBackend: ObservableObject {
                 isLooping: channel.isLooping,
                 isInsertActive: channel.isInsertActive,
                 aux1Send: nil, // mandate AUX: seguono il controller, non il pack
-                aux2Send: nil
+                aux2Send: nil,
+                pan: Float(channel.panValue)
             )
         }
     }
@@ -7821,6 +7824,8 @@ class LiveStemBackend: ObservableObject {
                         } else {
                             ch.gainValue = max(-12.0, min(12.0, Double(s.gainDB)))
                         }
+                        // Il pan non e' nel freeze: si ricarica uguale in Prepare e in Live-Set.
+                        ch.panValue = max(-100.0, min(100.0, Double(s.pan ?? 0.0)))
                         ch.isPreInsertActive = s.isPreInsertActive ?? true
                         ch.configureTrackShift(beats: s.trackShiftBeats, bpm: packBPM)
                         if let insertActive = s.isInsertActive {
@@ -7837,6 +7842,7 @@ class LiveStemBackend: ObservableObject {
                             ch.resetStudioEQToDefaults()
                         }
                         ch.gainValue = 0.0
+                        ch.panValue = 0.0
                         ch.isPreInsertActive = true
                         ch.configureTrackShift(beats: 0, bpm: packBPM)
                     }

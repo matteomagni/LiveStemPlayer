@@ -36,6 +36,13 @@ enum KnobFormat {
         if abs(v) < 0.05 { return "0.0" }
         return v > 0 ? String(format: "+%.1f", v) : String(format: "%.1f", v)
     }
+
+    /// Pan -100..100: "S 30", "C", "D 30".
+    static func pan(_ v: Double) -> String {
+        let amount = Int(abs(v).rounded())
+        if amount == 0 { return "C" }
+        return (v < 0 ? "S " : "D ") + "\(amount)"
+    }
 }
 
 // MARK: - Pulsanti
@@ -260,9 +267,11 @@ struct KnobView: View {
 
 // MARK: - Knob dei canali
 
-/// I quattro knob live di un canale, uguali in Prepare e in Live-Set.
+/// I knob live di un canale, uguali in Prepare e in Live-Set. Il pan sta solo
+/// nel pannello del canale.
 enum ChannelKnob {
     case gain
+    case pan
     case aux2
     case aux1
     case filter
@@ -280,6 +289,19 @@ enum ChannelKnob {
                 range: -12.0...12.0,
                 defaultValue: 0.0,
                 text: KnobFormat.signed(channel.gainValue) + (isHorizontal ? " dB" : ""),
+                color: Theme.knobNeutral,
+                diameter: diameter,
+                isBipolar: true,
+                isHorizontal: isHorizontal
+            )
+        case .pan:
+            return Self.make(
+                label: "Pan",
+                get: { channel.panValue },
+                set: { channel.panValue = $0 },
+                range: -100.0...100.0,
+                defaultValue: 0.0,
+                text: KnobFormat.pan(channel.panValue),
                 color: Theme.knobNeutral,
                 diameter: diameter,
                 isBipolar: true,

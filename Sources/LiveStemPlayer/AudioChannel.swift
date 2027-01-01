@@ -337,6 +337,16 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         }
     }
 
+    /// Pan: -100 (sinistra) .. 0 (centro) .. +100 (destra). Non entra nel freeze:
+    /// agisce dal vivo sia in Prepare sia in Live-Set.
+    @Published var panValue: Double = 0.0 {
+        didSet {
+            applyPan()
+            // Nessun nuovo render, ma va salvato nel pack: stesso avviso del Gain.
+            onStudioEQParamsChanged?()
+        }
+    }
+
     // HF (Red): -15..+15 dB, 1.5..16 kHz, Shelf (default) o Bell
     @Published var hfGainDB: Double = 0.0 {
         didSet {
@@ -721,6 +731,24 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         setFaderNodeVolume(faderVolume, ramped: true)
     }
 
+    /// Pan dopo il Pad FX e prima di Main e mandate AUX: sposta anche la coda del PAD.
+    /// AVAudioMixing.pan agisce solo sull'ingresso del mixer a valle, quindi va
+    /// impostato sui nodi che entrano nel fader (CH7: sul fader, perche' li'
+    /// puo' entrare l'EQ, che non ha pan).
+    /// Da richiamare dopo ogni ricollegamento del canale.
+    func applyPan() {
+        let pan = Float(max(-100.0, min(100.0, panValue)) / 100.0)
+        if hasAuxFXInStrip {
+            faderMixerNode.pan = pan
+            return
+        }
+        // Col PAD caricato il Mute Gate alimenta i due rami dry/wet: resta al
+        // centro, altrimenti il pan verrebbe applicato due volte.
+        muteGateMixer.pan = insertFXNode == nil ? pan : 0.0
+        insertOutputAdapter.pan = pan
+        insertDryAdapter.pan = pan
+    }
+
     func applyPreInsertBypassState() {
         preInsertFXNode?.auAudioUnit.shouldBypassEffect = !isPreInsertActive
     }
@@ -848,6 +876,7 @@ class AudioChannelStrip: ObservableObject, Identifiable {
         applyPreInsertBypassState()
         insertInputAdapter.outputVolume = 1.0
         applyInsertBypassState()
+        applyPan()
         setFaderNodeVolume(faderVolume, ramped: false)
 
         if index != 7 {
