@@ -13,6 +13,7 @@ SOURCES=(
   "Sources/LiveStemPlayer/PerformanceDiagnostics.swift"
   "Sources/LiveStemPlayer/AudioChannel.swift"
   "Sources/LiveStemPlayer/SessionFileWriters.swift"
+  "Sources/LiveStemPlayer/OggConverter.swift"
   "Sources/LiveStemPlayer/SessionRecorder.swift"
   "Sources/LiveStemPlayer/StemSeparator.swift"
   "Sources/LiveStemPlayer/LiveStemBackend.swift"
@@ -53,11 +54,11 @@ cat > "$INFO_PLIST_PATH" <<'EOF'
 </plist>
 EOF
 
-# Encoder MP3 (LAME) e FLAC in C: ricompilati solo se cambiano i sorgenti.
+# Encoder MP3 (LAME) e FLAC, decoder ogg (Vorbis e Opus) in C: ricompilati solo se cambiano i sorgenti.
 CODEC_DIR="$OUT_DIR/codecs"
 CODEC_STAMP="$CODEC_DIR/.done"
-if [[ ! -f "$CODEC_STAMP" || -n "$(find Sources/CLame Sources/CFLAC -type f -newer "$CODEC_STAMP" | head -1)" ]]; then
-  echo "Compilazione degli encoder MP3 e FLAC..."
+if [[ ! -f "$CODEC_STAMP" || -n "$(find Sources/CLame Sources/CFLAC Sources/COgg -type f -newer "$CODEC_STAMP" | head -1)" ]]; then
+  echo "Compilazione dei codec MP3, FLAC e ogg..."
   rm -rf "$CODEC_DIR"
   mkdir -p "$CODEC_DIR"
   for lib in CLame CFLAC; do
@@ -67,6 +68,14 @@ if [[ ! -f "$CODEC_STAMP" || -n "$(find Sources/CLame Sources/CFLAC -type f -new
         -c "$src" -o "$CODEC_DIR/$lib-$(basename "$src" .c).o"
     done
   done
+  # Ogg ha file con lo stesso nome in cartelle diverse: l'oggetto prende il percorso.
+  while IFS= read -r src; do
+    obj="${src#Sources/COgg/lib/}"
+    clang -O2 -w -DHAVE_CONFIG_H \
+      -I Sources/COgg/include -I Sources/COgg/lib -I Sources/COgg/lib/inc \
+      -I Sources/COgg/lib/opus -I Sources/COgg/lib/opus/celt -I Sources/COgg/lib/opus/silk \
+      -c "$src" -o "$CODEC_DIR/COgg-${obj//\//-}.o"
+  done < <(find Sources/COgg/lib -name '*.c')
   touch "$CODEC_STAMP"
 fi
 
@@ -74,6 +83,7 @@ echo "Compilazione di LiveStemPlayer..."
 swiftc -O \
   -I Sources/CLame/include \
   -I Sources/CFLAC/include \
+  -I Sources/COgg/include \
   "${SOURCES[@]}" \
   "$CODEC_DIR"/*.o \
   -o "$BIN_PATH" \

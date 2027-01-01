@@ -3840,6 +3840,7 @@ class LiveStemBackend: ObservableObject {
     /// Importa una cartella di file audio come nuovo stem pack: la copia
     /// (solo file audio e metadata.json di primo livello) dentro la cartella
     /// StemPacks attiva, poi riscansiona e seleziona il nuovo pack.
+    /// Gli ogg vengono convertiti in WAV.
     func importFolderAsStemPack(from sourceURL: URL) {
         guard !isImportingPack else { return }
 
@@ -3867,14 +3868,14 @@ class LiveStemBackend: ObservableObject {
         )) ?? []
 
         let audioFiles = entries.filter {
-            allowedExt.contains($0.pathExtension.lowercased()) &&
+            (allowedExt.contains($0.pathExtension.lowercased()) || OggConverter.isOgg($0)) &&
                 (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true
         }
         let metadataFile = entries.first { $0.lastPathComponent == "metadata.json" }
 
         guard !audioFiles.isEmpty else {
             packSaveIsError = true
-            packSaveMessage = "Nessun file audio (wav/aif/mp3/m4a/flac) in \(sourceFolder.lastPathComponent)."
+            packSaveMessage = "Nessun file audio (wav/aif/mp3/m4a/flac/ogg/opus) in \(sourceFolder.lastPathComponent)."
             return
         }
 
@@ -3888,7 +3889,11 @@ class LiveStemBackend: ObservableObject {
         }
 
         let filesToCopy = audioFiles + (metadataFile.map { [$0] } ?? [])
+        let destNames = OggConverter.destinationNames(for: filesToCopy)
+        let oggCount = filesToCopy.filter(OggConverter.isOgg).count
         let finalDestURL = destURL
+        // Nascosta: la playlist non la vede finché l'import non e' completo.
+        let workURL = rootURL.appendingPathComponent(".import-\(UUID().uuidString)", isDirectory: true)
 
         isImportingPack = true
         packSaveIsError = false
@@ -3898,16 +3903,23 @@ class LiveStemBackend: ObservableObject {
             let fm = FileManager.default
             var errorText: String? = nil
             do {
-                try fm.createDirectory(at: finalDestURL, withIntermediateDirectories: false, attributes: nil)
-                for file in filesToCopy {
-                    try fm.copyItem(
-                        at: file,
-                        to: finalDestURL.appendingPathComponent(file.lastPathComponent)
-                    )
+                try fm.createDirectory(at: workURL, withIntermediateDirectories: false, attributes: nil)
+                var oggIndex = 0
+                for (file, name) in zip(filesToCopy, destNames) {
+                    let target = workURL.appendingPathComponent(name)
+                    guard OggConverter.isOgg(file) else {
+                        try fm.copyItem(at: file, to: target)
+                        continue
+                    }
+                    oggIndex += 1
+                    let text = "Conversione ogg in WAV: \(oggIndex) di \(oggCount)..."
+                    DispatchQueue.main.async { self.packSaveMessage = text }
+                    try OggConverter.convertToWAV(from: file, to: target)
                 }
+                try fm.moveItem(at: workURL, to: finalDestURL)
             } catch {
                 errorText = error.localizedDescription
-                try? fm.removeItem(at: finalDestURL)
+                try? fm.removeItem(at: workURL)
             }
 
             DispatchQueue.main.async {

@@ -1,0 +1,4 @@
+module COgg {
+    header "cogg.h"
+    export *
+}
